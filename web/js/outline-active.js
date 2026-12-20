@@ -27,22 +27,8 @@ function destOrder(a, b) {
   return a.index - b.index;
 }
 
-function destReached(row, page, pdfY) {
-  if (row.page < page) return true;
-  if (row.page > page) return false;
-  if (!Number.isFinite(row.pdfY) || !Number.isFinite(pdfY)) return false;
-  return row.pdfY >= pdfY - SAME_PAGE_Y_SLOP;
-}
-
-/**
- * Section under the viewport: last dest at or above the reading point.
- * Same-page entries without Y snap to the first heading on that page,
- * not the last — so 1.1/1.2/1.3 never collapse onto 1.3.
- */
-export function pickOutlineActive(entries, view) {
-  const page = Number(view?.page);
-  if (!entries?.length || !Number.isFinite(page) || page < 1) return null;
-  const pdfY = Number(view?.pdfY);
+// Resolve and sort destinations once per mounted outline, not once per scroll.
+export function createOutlineLookup(entries) {
   const ranked = entries
     .map((entry, index) => ({
       entry,
@@ -52,15 +38,30 @@ export function pickOutlineActive(entries, view) {
     }))
     .filter((row) => Number.isFinite(row.page) && row.page > 0)
     .sort(destOrder);
-  if (!ranked.length) return null;
-  let active = null;
-  for (const row of ranked) {
-    if (destReached(row, page, pdfY)) active = row.entry;
-    else if (row.page > page) break;
-  }
-  if (!active || Number(active.page) < page) {
-    const firstOnPage = ranked.find((row) => row.page === page);
-    if (firstOnPage) active = firstOnPage.entry;
-  }
-  return active;
+
+  return view => {
+    const page = Number(view?.page);
+    if (!Number.isFinite(page) || page < 1) return null;
+    let lo = 0, hi = ranked.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ranked[mid].page < page) lo = mid + 1;
+      else hi = mid;
+    }
+    if (ranked[lo]?.page !== page) return ranked[lo - 1]?.entry ?? null;
+
+    // Without a Y destination, prefer the first heading on the page.
+    let active = ranked[lo].entry;
+    const pdfY = Number(view.pdfY);
+    if (Number.isFinite(pdfY)) {
+      for (let i = lo; ranked[i]?.page === page; i++) {
+        if (ranked[i].pdfY >= pdfY - SAME_PAGE_Y_SLOP) active = ranked[i].entry;
+      }
+    }
+    return active;
+  };
+}
+
+export function pickOutlineActive(entries, view) {
+  return entries?.length ? createOutlineLookup(entries)(view) : null;
 }

@@ -10,7 +10,7 @@ import {
 import { askDocument, clearAskMemory, createAskMemory, snapshotAskMemory, restoreAskMemory } from "./ask-document.js";
 import { cacheHitPercent, formatCompactCount } from "./openai-chat.js";
 import { renderThinking } from "./thinking-view.js";
-import { highlightSnippet, searchDocument } from "./search.js";
+import { createSearchPanel } from "./search-panel.js";
 import { loadSettings, saveSettings, initSettings } from "./settings.js";
 import { applyDocumentTranslations, getLocale, setLocale, t } from "./i18n.js";
 import { buildDocumentPropertyRows } from "./document-properties.js";
@@ -29,7 +29,7 @@ import { prepareSelectionForTranslation } from "./selection-text.js";
 import { applyBubblePlacement } from "./translate-bubble-placement.js";
 import { formatBubbleModelLabel, isAllowedApiBaseUrl } from "./translate-provider.js";
 import { MAX_TRANSLATE_CHARS, translateText } from "./translate.js";
-import { destPdfY, pickOutlineActive } from "./outline-active.js";
+import { createOutlineLookup, destPdfY } from "./outline-active.js";
 import { PasswordResponses } from "../vendor/pdfjs/build/pdf.mjs";
 import { PdfViewer } from "./viewer.js";
 
@@ -128,10 +128,10 @@ function closeDocTitlePopover() {
 }
 
 function currentOutlinePath() {
-  if (typeof outlineTreeApi === "undefined" || typeof pickOutlineActive !== "function") return [];
+  if (typeof outlineTreeApi === "undefined") return [];
   if (typeof viewer === "undefined" || !outlineTreeApi?.entries?.length) return [];
   const view = viewer.getReadingPoint?.() || { page: viewer.currentPage || 1, pdfY: NaN };
-  const active = pickOutlineActive(outlineTreeApi.entries, view);
+  const active = outlineTreeApi.lookup(view);
   if (!active) return [];
   const path = [];
   for (let entry = active; entry; entry = entry.parent) path.unshift(entry);
@@ -366,7 +366,8 @@ const viewer = new PdfViewer({
     scheduleSaveReadingPosition();
     scheduleOutlineActive();
   },
-  onIndex: refreshIndexedSearch,
+  onIndex: () => search.refreshIndex(),
+  onRestoreHit: () => search.syncSelection(),
   onPassword: requestPdfPassword,
 });
 if (globalThis.__PDF_BENCH__) globalThis.__pdfViewer = viewer;
@@ -378,12 +379,12 @@ fileInput.hidden = true;
 document.body.appendChild(fileInput);
 
 let settings = loadSettings();
-let searchHits = [];
-const searchOptions = { matchCase: false, wholeWord: false };
-let searchResultOptions = null;
+const search = createSearchPanel({
+  viewer, history, open: openSearch, isOpen: isSearchOpen,
+  close: () => dualRailActive ? setRailCollapsed(true) : setSidebarCollapsed(true),
+  reflow: scheduleAutoZoomReflow,
+});
 let openGeneration = 0;
-let searchGeneration = 0;
-let indexRefreshTimer = 0;
 let objectUrl = null;
 let nativePdf = null;
 let activeDocument = null;
@@ -391,6 +392,7 @@ let recoverableDocument = null;
 let pdfExportJob = null;
 let pdfExportNoticeTimer = 0;
 let readingNoticeTimer = 0;
+let readingNoticePage = null;
 let currentFingerprint = "";
 let positionSaveTimer = 0;
 let clearedReadingPosition = null;
@@ -428,7 +430,9 @@ function syncZoom(mode) {
   const value = String(mode);
   const select = $("zoom-select");
   const preset = [...select.options].find(opt => opt.value === value);
-  $("zoom-label").textContent = preset?.textContent || `${Math.round(Number(value))}%`;
+  const label = preset?.textContent || `${Math.round(Number(value))}%`;
+  if ($("zoom-label").textContent === label && select.value === value) return;
+  $("zoom-label").textContent = label;
   select.value = value;
   for (const item of zoomMenuItems) {
     item.setAttribute("aria-checked", String(item.dataset.zoom === value));
@@ -439,7 +443,8 @@ const APP_TITLE = "Fast PDF Viewer – AI Translation";
 
 function syncTabTitle() {
   const name = viewer.name?.trim();
-  document.title = viewer.pdf || name ? (name || APP_TITLE) : APP_TITLE;
+  const title = name || APP_TITLE;
+  if (document.title !== title) document.title = title;
 }
 
 function applyTabTitle(name) {
@@ -467,7 +472,10 @@ function syncPdfExportButton() {
   button.title = `${busy ? t("exportingPdf") : label} (${shortcutChord("S")})`;
   button.setAttribute("aria-label", button.title);
   button.setAttribute("aria-busy", String(busy));
-  $("pdf-save-icon").setAttribute("href", activeDocument?.sourceKind === "local" ? "#i-save" : "#i-download");
+  // Reassigning even the same SVG <use> reference forces a layout on the next scroll read.
+  const icon = $("pdf-save-icon");
+  const href = activeDocument?.sourceKind === "local" ? "#i-save" : "#i-download";
+  if (icon.getAttribute("href") !== href) icon.setAttribute("href", href);
 }
 
 function clearPdfExportNotice() {
@@ -574,17 +582,19 @@ async function openInBrowserPdf() {
 }
 
 function syncToolbar(state) {
+  if (readingNoticePage !== null && readingNoticePage !== state.page) hideReadingNotice();
   const hasDoc = Boolean(viewer.pdf);
   const documentTitle = viewer.name || t("noFile");
   $("page-controls").hidden = !hasDoc;
   $("page-divider").hidden = !hasDoc;
   $("page-input").value = hasDoc ? String(state.page || 1) : "—";
   $("page-input").disabled = !hasDoc;
-  $("page-count").textContent = hasDoc ? String(viewer.pageCount || 0) : "—";
-  $("doc-title").textContent = documentTitle;
+  const count = hasDoc ? String(viewer.pageCount || 0) : "—";
+  if ($("page-count").textContent !== count) $("page-count").textContent = count;
+  if ($("doc-title").textContent !== documentTitle) $("doc-title").textContent = documentTitle;
   $("doc-title").title = documentTitle;
   $("doc-title").setAttribute("aria-label", documentTitle);
-  $("doc-title-menu-label").textContent = documentTitle;
+  if ($("doc-title-menu-label").textContent !== documentTitle) $("doc-title-menu-label").textContent = documentTitle;
   $("btn-doc-title-menu").title = documentTitle;
   $("btn-doc-title-menu").setAttribute("aria-label", documentTitle);
   if (!docTitlePopover.hidden) fillDocTitlePopover();
@@ -598,6 +608,7 @@ function syncToolbar(state) {
   $("btn-back").disabled = !history.canBack();
   $("btn-forward").disabled = !history.canForward();
   updateOutlineActive();
+  if (chipSelection) scheduleRepositionBubble();
   scheduleSaveReadingPosition();
   syncTabTitle();
 }
@@ -610,19 +621,24 @@ function stepPage(delta) {
 }
 
 function readingStateToSave() {
-  if (!currentFingerprint || !viewer.pdf) return null;
+  if (!currentFingerprint || !viewer.pdf || viewer.restoringPosition) return null;
   const state = viewer.getState();
   if (clearedReadingPosition?.fingerprint === currentFingerprint) {
     const previous = clearedReadingPosition.state;
-    if (state.page === previous.page && state.zoom === previous.zoom &&
-        state.scrollTop === previous.scrollTop && state.scrollLeft === previous.scrollLeft) return null;
+    // Prefetch can change absolute offsets even when the reader hasn't moved.
+    const a = state.anchor, b = previous.anchor;
+    const sameAnchor = a && b && a.page === b.page && Number.isFinite(a.pdfX) && Number.isFinite(a.pdfY)
+      && a.pdfX === b.pdfX && a.pdfY === b.pdfY;
+    const sameScroll = state.scrollTop === previous.scrollTop && state.scrollLeft === previous.scrollLeft;
+    if (state.page === previous.page && state.zoom === previous.zoom && (sameAnchor || sameScroll)) return null;
     clearedReadingPosition = null;
   }
   return state;
 }
 
 function scheduleSaveReadingPosition() {
-  if (!readingStateToSave()) return;
+  if (!currentFingerprint || !viewer.pdf) return;
+  if (clearedReadingPosition && !readingStateToSave()) return;
   clearTimeout(positionSaveTimer);
   positionSaveTimer = setTimeout(() => {
     positionSaveTimer = 0;
@@ -652,7 +668,13 @@ function scheduleOutlineActive() {
 
 function setOutlineActive(active) {
   if (!outlineTreeApi?.entries?.length) return;
-  for (const entry of outlineTreeApi.entries) {
+  const previous = outlineTreeApi.active;
+  if (previous === active) return;
+  outlineTreeApi.active = active;
+  // Initialize accessibility state on mount, then touch only changed rows.
+  const changed = previous === undefined ? outlineTreeApi.entries : [previous, active];
+  for (const entry of changed) {
+    if (!entry) continue;
     const selected = entry === active;
     entry.btn.classList.toggle("active", selected);
     if (selected) entry.btn.setAttribute("aria-current", "true");
@@ -669,7 +691,7 @@ function setOutlineActive(active) {
 function updateOutlineActive() {
   if (!outlineTreeApi?.entries?.length) return;
   const view = viewer.getReadingPoint?.() || { page: viewer.currentPage || 1, pdfY: NaN };
-  setOutlineActive(pickOutlineActive(outlineTreeApi.entries, view));
+  setOutlineActive(outlineTreeApi.lookup(view));
 }
 
 /** Live outline entries from the last renderOutline mount (cleared when pane resets). */
@@ -774,11 +796,13 @@ function markZoomTouched() {
 
 function hideReadingNotice() {
   clearTimeout(readingNoticeTimer);
+  readingNoticePage = null;
   $("reading-notice").hidden = true;
 }
 
 function showReadingNotice(page) {
   hideReadingNotice();
+  readingNoticePage = page;
   $("reading-notice-text").textContent = t("readingRestored", { page });
   $("reading-notice").hidden = false;
   readingNoticeTimer = setTimeout(hideReadingNotice, 10000);
@@ -796,18 +820,15 @@ $("viewer-status-restore").addEventListener("click", async () => {
 
 async function openSource(getSource, { restore = null } = {}) {
   const request = ++openGeneration;
-  searchGeneration += 1;
   flushReadingPosition();
-  if (!restore && viewer.pdf && activeDocument) {
+  if (!restore && viewer.pdf && activeDocument && !viewer.restoringPosition) {
     recoverableDocument = { ...activeDocument, state: viewer.getState() };
   }
   activeDocument = null;
   clearPdfExportNotice();
   hideReadingNotice();
   $("viewer-status-restore").hidden = true;
-  clearTimeout(indexRefreshTimer);
-  indexRefreshTimer = 0;
-  clearTimeout(searchTimer);
+  search.reset();
   cancelTranslate();
   cancelAsk();
   clearAskMemory(askMemory);
@@ -821,9 +842,6 @@ async function openSource(getSource, { restore = null } = {}) {
   syncOriginalPdfButton();
   currentFingerprint = "";
   clearedReadingPosition = null;
-  $("search-input").value = "";
-  $("search-clear").hidden = true;
-  renderSearchList([], "");
   $("outline-pane").replaceChildren();
   outlineTreeApi = null;
   outlineTitles = [];
@@ -867,18 +885,17 @@ async function openSource(getSource, { restore = null } = {}) {
     syncOriginalPdfButton();
     const saved = restore?.state || loadReadingPosition(currentFingerprint, source);
     if (saved) {
-      viewer.applyReadingPosition(saved);
-      markZoomTouched();
-      showReadingNotice(saved.page || saved.anchor?.page || viewer.currentPage || 1);
+      const restored = await viewer.applyReadingPosition(saved);
+      if (request !== openGeneration) return false;
+      if (restored !== false) {
+        markZoomTouched();
+        showReadingNotice(viewer.currentPage);
+      }
     } else if (!userZoomTouched) {
       // First open fits the full page; later opens respect the user's zoom.
       viewer.setZoom("page-fit", { silent: true });
     }
     await renderOutline(request);
-    if (request !== openGeneration) return false;
-    if ($("search-input").value.trim()) {
-      await runSearch($("search-input").value);
-    }
     if (request !== openGeneration) return false;
     recoverableDocument = null;
     return true;
@@ -988,7 +1005,7 @@ async function renderOutline(request) {
     if (entry.hasChildren) entry.node?.setAttribute("aria-expanded", String(expanded));
     branch.inert = !expanded;
     const prior = branchAnimations.get(branch);
-    const fromHeight = branch.getBoundingClientRect().height;
+    const fromHeight = animate ? branch.getBoundingClientRect().height : 0;
     const fromOpacity = prior ? Number.parseFloat(getComputedStyle(branch).opacity) : (wasExpanded ? 1 : 0);
     if (prior) {
       prior.cancel();
@@ -1117,7 +1134,7 @@ async function renderOutline(request) {
     pageNumber: Number.isFinite(entry.page) && entry.page > 0 ? entry.page : 0,
     depth: entry.depth,
   }));
-  outlineTreeApi = { entries, setEntryExpanded };
+  outlineTreeApi = { entries, setEntryExpanded, lookup: createOutlineLookup(entries) };
   outlineAutoReveal = true;
   syncOutlineTreeActions();
   if (isSidebarCollapsed()) syncSidebarTabStops(true);
@@ -1151,130 +1168,6 @@ async function attachOutlinePages(items, ctx) {
       /* skip */
     }
     if (item.items?.length) await attachOutlinePages(item.items, ctx);
-  }
-}
-
-function renderSearchList(hits, query, start = Math.max(0, viewer.hitIndex - 50), reveal = false) {
-  searchHits = hits;
-  const list = $("search-list");
-  const previousScroll = list.scrollTop;
-  const restoreHitFocus = list.contains(document.activeElement)
-    && document.activeElement.classList.contains("search-hit");
-  let activeButton = null;
-  const count = $("search-count");
-  list.replaceChildren();
-  $("search-prev").disabled = hits.length === 0;
-  $("search-next").disabled = hits.length === 0;
-  if (!query) {
-    count.hidden = true;
-    list.innerHTML = `<div class="empty-side">${t("searchPrompt")}</div>`;
-    return;
-  }
-  count.hidden = false;
-  if (!hits.length) {
-    count.textContent = t("zeroResults");
-    list.innerHTML = `<div class="empty-side">${t("noMatches")}</div>`;
-    return;
-  }
-  count.textContent = `${viewer.hitIndex + 1} / ${hits.length}`;
-  const end = Math.min(hits.length, start + 200);
-  const moreButton = (label, nextStart) => {
-    const button = document.createElement("button");
-    button.className = "btn";
-    button.textContent = label;
-    button.addEventListener("click", () => renderSearchList(hits, query, nextStart));
-    list.appendChild(button);
-  };
-  if (start > 0) moreButton(t("previousResults"), Math.max(0, start - 200));
-  hits.slice(start, end).forEach((hit, localIndex) => {
-    const index = start + localIndex;
-    const btn = document.createElement("button");
-    btn.className = `search-hit${index === viewer.hitIndex ? " active" : ""}`;
-    if (index === viewer.hitIndex) activeButton = btn;
-    btn.innerHTML = `<div class="meta">${t("pageMeta", { page: hit.pageNumber, current: index + 1, total: hits.length })}</div>
-      <div class="snippet">${highlightSnippet(hit.snippet, query, searchOptions)}</div>`;
-    btn.addEventListener("click", async () => {
-      try {
-        await viewer.jumpToHit(index, { push: true });
-        if (searchHits === hits && $("search-input").value === query) renderSearchList(hits, query, undefined, true);
-      } catch (error) {
-        if (searchHits === hits) list.textContent = t("locateFailed", { message: error.message || error });
-      }
-    });
-    list.appendChild(btn);
-  });
-  if (end < hits.length) moreButton(t("nextResults"), end);
-  list.scrollTop = previousScroll;
-  if (restoreHitFocus) activeButton?.focus({ preventScroll: true });
-  if (reveal && activeButton && !isSidebarCollapsed() && sidebarMode === "search") {
-    // Scroll only the results container; keep keyboard navigation within the list.
-    const bounds = list.getBoundingClientRect?.();
-    const item = activeButton.getBoundingClientRect?.();
-    if (bounds && item) {
-      if (item.top < bounds.top) list.scrollTop += item.top - bounds.top;
-      else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
-    }
-  }
-}
-
-function refreshIndexedSearch() {
-  if (indexRefreshTimer) return;
-  if ($("search-input").value.trim()) indexRefreshTimer = setTimeout(() => {
-    indexRefreshTimer = 0;
-    runSearch($("search-input").value, searchGeneration, false);
-  }, 100);
-}
-
-async function runSearch(query, request = searchGeneration, jump = true) {
-  const generation = viewer.generation;
-  const current = () => request === searchGeneration && generation === viewer.generation;
-  try {
-    if (!current()) return;
-    const searchStarted = globalThis.__PDF_BENCH__ ? performance.now() : 0;
-    const options = { ...searchOptions };
-    const hits = searchDocument(viewer.pageTexts, query, options);
-    if (globalThis.__PDF_BENCH__) {
-      globalThis.__pdfSearchBench = {
-        searchDocumentMs: performance.now() - searchStarted,
-        hitCount: hits.length,
-        query,
-      };
-    }
-    const unchanged = !jump && hits.length === searchHits.length && viewer.query === query
-      && searchResultOptions?.matchCase === options.matchCase
-      && searchResultOptions?.wholeWord === options.wholeWord;
-    // Keep the result list independent of page rendering: showHits may await
-    // jumpToHit → renderPage for the current target only.
-    const shown = unchanged
-      ? null
-      : viewer.showHits(hits, query, jump ? 0 : Math.max(0, viewer.hitIndex), { jump, historyGroup: jump ? "search-input" : null });
-    if (!current()) {
-      await shown;
-      return;
-    }
-    searchResultOptions = options;
-    renderSearchList(unchanged ? searchHits : hits, query, undefined, jump);
-    if (globalThis.__PDF_BENCH__) {
-      globalThis.__pdfSearchBench.resultListVisibleMs = performance.now() - searchStarted;
-    }
-    if (query && jump) openSearch();
-    if (shown) await shown;
-    if (!current()) return;
-    if (globalThis.__PDF_BENCH__) {
-      globalThis.__pdfSearchBench.firstJumpMs = performance.now() - searchStarted;
-    }
-    if (query) {
-      if (viewer.indexError) {
-        const warning = document.createElement("div");
-        warning.className = "empty-side";
-        warning.textContent = t("partialIndex");
-        $("search-list").appendChild(warning);
-      } else if (viewer.indexedPages < viewer.pageCount) {
-        $("search-count").textContent += ` · ${t("indexing", { current: viewer.indexedPages, total: viewer.pageCount })}`;
-      }
-    }
-  } catch (error) {
-    if (current()) $("search-list").textContent = t("searchFailed", { message: error.message || error });
   }
 }
 
@@ -1447,10 +1340,16 @@ function isRailCollapsed() {
   return document.querySelector(".workspace").classList.contains("rail-collapsed");
 }
 
-function syncSearchButton() {
-  const open = dualRailActive
+function isSearchOpen() {
+  return dualRailActive
     ? !isRailCollapsed() && railMode === "search"
     : sidebarMode === "search" && !isSidebarCollapsed();
+}
+
+function syncSearchButton() {
+  const open = isSearchOpen();
+  if (open) search.onOpen();
+  else search.cancelPreview();
   $("btn-search-toggle")?.setAttribute("aria-expanded", String(open));
   $("btn-search-toggle")?.classList.toggle("active", open);
 }
@@ -1464,6 +1363,12 @@ function syncAskButton() {
 }
 
 function openSearch() {
+  search.hideStrip();
+  if (isSearchOpen()) {
+    search.onOpen();
+    $("search-input").focus();
+    return;
+  }
   if (dualRailActive) {
     selectRail("search");
     setRailCollapsed(false);
@@ -1782,7 +1687,7 @@ function clearAskSession() {
   askGeneration += 1;
   askHits = [];
   askCitationIndex = -1;
-  viewer.clearHits();
+  if (!search.ownsHighlights()) viewer.clearHits();
   clearAskMemory(askMemory);
   resetAskThread();
   hideAskMeter();
@@ -1865,7 +1770,7 @@ function retryAskTurn(root) {
   askGeneration += 1;
   restoreAskMemory(askMemory, turn.memoryBefore);
   for (const removed of askThread.splice(index)) removed.root.remove();
-  viewer.clearHits();
+  if (!search.ownsHighlights()) viewer.clearHits();
   void runAsk(turn.question);
 }
 
@@ -2086,7 +1991,7 @@ async function jumpToAskCitation(index, hits = askHits) {
     return;
   }
   viewer.clearHits();
-  viewer.goToPage(hit.pageNumber, { push: true });
+  await viewer.goToPage(hit.pageNumber, { push: true });
 }
 
 async function runAsk(question = $("ask-input")?.value || "") {
@@ -2232,8 +2137,6 @@ function syncSidebarTabStops(collapsed) {
         if (prev === "") el.removeAttribute("tabindex");
         else el.setAttribute("tabindex", prev);
         delete el.dataset.sidebarTabindex;
-      } else {
-        el.removeAttribute("tabindex");
       }
       if (el.classList.contains("outline-toggle") && el.classList.contains("is-leaf")) {
         el.setAttribute("aria-hidden", "true");
@@ -2258,6 +2161,7 @@ function setPanelInert(panel, collapsed) {
 
 function setSidebarCollapsed(collapsed) {
   if (collapsed) history.endGroup?.();
+  else search.hideStrip();
   document.querySelector(".workspace").classList.toggle("sidebar-collapsed", collapsed);
   setPanelInert($("sidebar"), collapsed);
   syncSidebarTabStops(collapsed);
@@ -2288,8 +2192,6 @@ function syncRailTabStops(collapsed) {
         if (prev === "") el.removeAttribute("tabindex");
         else el.setAttribute("tabindex", prev);
         delete el.dataset.railTabindex;
-      } else {
-        el.removeAttribute("tabindex");
       }
       el.removeAttribute("aria-hidden");
     }
@@ -2428,6 +2330,7 @@ railResizeHandle?.addEventListener("keydown", (event) => {
 
 let viewportReflowTimer = 0;
 window.addEventListener("resize", () => {
+  if (window.innerWidth > 900) search.hideStrip();
   const nextDual = isDualRail();
   if (nextDual !== dualRailActive) applyDualRailLayout(nextDual, { crossing: true });
   if (!sidebarResizeDrag) setSidebarWidth(readSavedPanelWidth(SIDEBAR_WIDTH_STORAGE_KEY));
@@ -2672,81 +2575,6 @@ $("page-input").addEventListener("keydown", (event) => {
   }
 });
 
-let searchTimer = 0;
-for (const [id, key] of [["search-match-case", "matchCase"], ["search-whole-word", "wholeWord"]]) {
-  const button = $(id);
-  button.setAttribute("aria-pressed", String(searchOptions[key]));
-  button.addEventListener("click", () => {
-    searchOptions[key] = !searchOptions[key];
-    button.setAttribute("aria-pressed", String(searchOptions[key]));
-    const request = ++searchGeneration;
-    clearTimeout(searchTimer);
-    clearTimeout(indexRefreshTimer);
-    indexRefreshTimer = 0;
-    viewer.clearHits();
-    const query = $("search-input").value;
-    if (query) runSearch(query, request);
-    else renderSearchList([], "");
-  });
-}
-$("search-input").addEventListener("input", (event) => {
-  const query = event.target.value;
-  const request = ++searchGeneration;
-  $("search-clear").hidden = !query;
-  clearTimeout(searchTimer);
-  viewer.clearHits();
-  if (!query) {
-    history.endGroup?.();
-    renderSearchList([], "");
-  }
-  searchTimer = setTimeout(() => runSearch(query, request), 180);
-});
-$("search-clear").addEventListener("click", () => {
-  history.endGroup?.();
-  searchGeneration += 1;
-  clearTimeout(searchTimer);
-  viewer.clearHits();
-  $("search-input").value = "";
-  $("search-clear").hidden = true;
-  renderSearchList([], "");
-  $("search-input").focus();
-});
-$("search-input").addEventListener("keydown", async (event) => {
-  if (searchHits.length && (event.key === "Enter" || event.key === "ArrowDown" || event.key === "ArrowUp")) {
-    event.preventDefault();
-    if (event.shiftKey || event.key === "ArrowUp") await moveHit(-1);
-    else await moveHit(1);
-  }
-  if (event.key === "Escape") {
-    event.preventDefault();
-    event.stopPropagation();
-    if (dualRailActive) setRailCollapsed(true);
-    else setSidebarCollapsed(true);
-    $("btn-search-toggle")?.focus();
-  }
-});
-$("search-list").addEventListener("keydown", async (event) => {
-  if (!event.target?.closest?.(".search-hit") || !searchHits.length) return;
-  if (event.key !== "Enter" && event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-  event.preventDefault();
-  if (event.shiftKey || event.key === "ArrowUp") await moveHit(-1);
-  else await moveHit(1);
-});
-$("search-prev").addEventListener("click", () => moveHit(-1));
-$("search-next").addEventListener("click", () => moveHit(1));
-
-async function moveHit(step) {
-  if (!searchHits.length) return;
-  const hits = searchHits;
-  const next = (viewer.hitIndex + step + hits.length) % hits.length;
-  try {
-    await viewer.jumpToHit(next, { push: true });
-    if (searchHits === hits) renderSearchList(hits, $("search-input").value, undefined, true);
-  } catch (error) {
-    if (searchHits === hits) $("search-list").textContent = t("locateFailed", { message: error.message || error });
-  }
-}
-
 const wrap = $("viewer-wrap");
 wrap.addEventListener("dragover", (event) => {
   event.preventDefault();
@@ -2825,7 +2653,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   const typing = event.target?.matches?.("input, textarea, select, [contenteditable]") || event.target?.isContentEditable;
-  const inReaderChrome = event.target?.closest?.(".toolbar, #sidebar, #zoom-menu, #translate-bubble, #translate-chip");
+  const inReaderChrome = event.target?.closest?.(".toolbar, #sidebar, #rail, #search-strip, #zoom-menu, #translate-bubble, #translate-chip");
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !event.shiftKey && !event.altKey) {
     event.preventDefault();
     void saveCurrentPdf();
@@ -2865,7 +2693,7 @@ window.addEventListener("keydown", (event) => {
     event.preventDefault();
     viewer.back();
   }
-  if (viewer.pdf && !typing && !inReaderChrome && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+  if (!event.defaultPrevented && viewer.pdf && !typing && !inReaderChrome && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
     const direction = event.key === "ArrowDown" || event.key === "PageDown" ? 1
       : event.key === "ArrowUp" || event.key === "PageUp" ? -1 : 0;
     if (direction && event.altKey && event.key.startsWith("Page")) {
@@ -2873,12 +2701,17 @@ window.addEventListener("keydown", (event) => {
       stepPage(direction);
     } else if (direction && !event.altKey) {
       event.preventDefault();
+      viewer.beginNavigation?.();
       const distance = event.key.startsWith("Page") ? Math.max(80, wrap.clientHeight * 0.9) : 48;
       wrap.scrollTop = Math.max(0, wrap.scrollTop + direction * distance);
     }
   }
   if (event.key === "Escape") {
     event.preventDefault();
+    if (chipSelection) {
+      hideTranslateChip();
+      return;
+    }
     if (!$("translate-bubble").hidden) {
       hideBubble({ force: true });
       return;
@@ -2900,6 +2733,11 @@ window.addEventListener("keydown", (event) => {
     if (isAskMeterOpen()) {
       setAskMeterOpen(false);
       $("ask-meter-summary")?.focus();
+      return;
+    }
+    if (!$("search-strip").hidden) {
+      search.hideStrip();
+      $("btn-search-toggle").focus();
       return;
     }
     if (dualRailActive && !isRailCollapsed()) {
@@ -2924,7 +2762,7 @@ const bubbleHeader = $("bubble-header");
 const bubbleDragHandle = $("bubble-drag-handle");
 const bubbleResizeHandle = $("bubble-resize-handle");
 let selectedText = "";
-let translateChipText = "";
+let chipSelection = null;
 let selectedTranslationMode = "passage";
 let bubbleSelectionRect = null;
 let isBubblePinned = false;
@@ -3292,14 +3130,43 @@ function cancelTranslate() {
 
 function hideTranslateChip() {
   translateChip.hidden = true;
-  translateChipText = "";
+  chipSelection = null;
+}
+
+function chipAnchor() {
+  if (!chipSelection || translateChip.hidden || chipSelection.generation !== viewer.generation) return null;
+  const { page, relative } = chipSelection;
+  if (!relative) return currentSelectionRect();
+  // Zoom replaces the text layer (and the browser's Range), but the page
+  // placeholder survives. Keep the explicit action tied to that same text.
+  const box = page.getBoundingClientRect();
+  const left = box.left + relative.x * box.width;
+  const top = box.top + relative.y * box.height;
+  const width = relative.width * box.width;
+  const height = relative.height * box.height;
+  return { left, top, width, height, right: left + width, bottom: top + height };
+}
+
+function translateFromChip() {
+  const rect = chipAnchor();
+  if (!rect) {
+    hideTranslateChip();
+    return false;
+  }
+  selectedTranslationMode = chipSelection.mode;
+  openTranslatePanel(rect, chipSelection.text);
+  return true;
 }
 
 function repositionTranslateChip() {
   if (translateChip.hidden) return;
-  const rect = currentSelectionRect();
-  if (!rect) return;
+  const rect = chipAnchor();
   const viewport = wrap.getBoundingClientRect();
+  if (!rect || rect.bottom < viewport.top || rect.top > viewport.bottom ||
+      rect.right < viewport.left || rect.left > viewport.right) {
+    hideTranslateChip();
+    return;
+  }
   const gap = 8;
   const margin = 8;
   translateChip.hidden = false;
@@ -3330,8 +3197,15 @@ function hideBubble({ force = false } = {}) {
   cancelTranslate();
 }
 
-function showTranslateChip(selectionRect, text) {
-  translateChipText = text;
+function showTranslateChip({ anchor: selectionRect, text, page, mode }) {
+  const box = page?.getBoundingClientRect();
+  const relative = box?.width && box.height ? {
+    x: (selectionRect.left - box.left) / box.width,
+    y: (selectionRect.top - box.top) / box.height,
+    width: selectionRect.width / box.width,
+    height: selectionRect.height / box.height,
+  } : null;
+  chipSelection = { text, page, mode, relative, generation: viewer.generation, zoomRevision: viewer.zoomRevision };
   bubbleSelectionRect = selectionRect;
   translateChip.hidden = false;
   repositionTranslateChip();
@@ -3521,6 +3395,8 @@ async function runTranslate(selectionId = bubbleSelectionId) {
 let selectionStartedInTextLayer = false;
 document.addEventListener("pointerdown", (event) => {
   selectionStartedInTextLayer = event.button === 0 && Boolean(event.target?.closest?.(".textLayer"));
+  // An old translation chip can become the selection endpoint during a new drag.
+  if (selectionStartedInTextLayer) hideTranslateChip();
   if (bubble.hidden) return;
   if (isBubblePinned) return;
   const target = event.target;
@@ -3552,46 +3428,64 @@ document.addEventListener("mouseup", (event) => {
   showPdfSelection();
 });
 
+function readPdfSelection(selection) {
+  if (!selection?.rangeCount || selection.isCollapsed) return null;
+  const range = selection.getRangeAt(0);
+  const layer = range.endContainer?.parentElement?.closest?.(".textLayer") ||
+    range.startContainer?.parentElement?.closest?.(".textLayer");
+  if (!layer) return null;
+  const prepared = prepareSelectionForTranslation(selection);
+  if (!prepared.text && !prepared.tooLong) return null;
+  const anchor = getSelectionAnchorRect(range, wrap.getBoundingClientRect(), selection);
+  const page = selection.focusNode?.parentElement?.closest?.(".page") || layer.closest?.(".page");
+  return { ...prepared, anchor, page };
+}
+
+// Keyboard and accessibility actions can edit a selection without another
+// mouseup. Updating the chip must never send a translation request.
+document.addEventListener("selectionchange", () => {
+  if (!chipSelection) return;
+  const selection = window.getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed || !selection.toString()) {
+    if (chipSelection.zoomRevision === viewer.zoomRevision && !viewer.pinch && !viewer.zoomPending) {
+      hideTranslateChip();
+    }
+    return;
+  }
+  const prepared = readPdfSelection(selection);
+  if (prepared?.text) showTranslateChip(prepared);
+  else hideTranslateChip();
+});
+
 function showPdfSelection({ explicit = false, dismissEmpty = true } = {}) {
   const selection = window.getSelection();
-  const prepared = selection?.rangeCount ? prepareSelectionForTranslation(selection) : null;
-  if (prepared?.tooLong) {
-    const range = selection.getRangeAt(0);
-    const anchor = getSelectionAnchorRect(range, wrap.getBoundingClientRect(), selection);
-    selectedTranslationMode = "passage";
-    const selectionId = openTranslatePanel(anchor, "", { startTranslate: false });
-    setTranslateError(
-      t("textTooLong", { count: prepared.charCount, max: MAX_TRANSLATE_CHARS }),
-      selectionId,
-    );
-    return true;
-  }
-  const text = prepared?.text || "";
-  if (!text || !selection?.rangeCount) {
+  const prepared = readPdfSelection(selection);
+  if (!prepared) {
+    if (explicit && chipSelection && !selection?.toString()) return translateFromChip();
     if (dismissEmpty) {
       hideTranslateChip();
       hideBubble();
     }
     return false;
   }
-  const range = selection.getRangeAt(0);
-  const inTextLayer =
-    range.endContainer.parentElement?.closest(".textLayer") ||
-    range.startContainer.parentElement?.closest(".textLayer");
-  if (!inTextLayer) {
-    if (dismissEmpty) hideBubble();
-    return false;
+  if (prepared.tooLong) {
+    selectedTranslationMode = "passage";
+    const selectionId = openTranslatePanel(prepared.anchor, "", { startTranslate: false });
+    setTranslateError(
+      t("textTooLong", { count: prepared.charCount, max: MAX_TRANSLATE_CHARS }),
+      selectionId,
+    );
+    return true;
   }
-  selectedTranslationMode = prepared.mode;
-  const anchor = getSelectionAnchorRect(range, wrap.getBoundingClientRect(), selection);
   if (explicit || isAutoTranslateOn()) {
-    openTranslatePanel(anchor, text);
-  } else if (isBubblePinned) {
-    showTranslateChip(anchor, text);
+    selectedTranslationMode = prepared.mode;
+    openTranslatePanel(prepared.anchor, prepared.text);
   } else {
-    bubble.hidden = true;
-    cancelTranslate();
-    showTranslateChip(anchor, text);
+    if (!isBubblePinned) {
+      bubble.hidden = true;
+      cancelTranslate();
+    }
+    showTranslateChip(prepared);
   }
   return true;
 }
@@ -3599,11 +3493,11 @@ function showPdfSelection({ explicit = false, dismissEmpty = true } = {}) {
 wrap.addEventListener("scroll", scheduleRepositionBubble, { passive: true });
 window.addEventListener("resize", scheduleRepositionBubble);
 
+// Do not collapse the selection between pressing and activating the chip.
+translateChip.addEventListener("mousedown", event => event.preventDefault());
 translateChip.addEventListener("click", (event) => {
   event.stopPropagation();
-  const rect = currentSelectionRect() || bubbleSelectionRect;
-  if (!rect || !translateChipText) return;
-  openTranslatePanel(rect, translateChipText);
+  translateFromChip();
 });
 
 $("btn-bubble-pin").addEventListener("click", (event) => {
@@ -3987,10 +3881,12 @@ $("btn-settings-close")?.addEventListener("click", () => {
 $("btn-clear-reading-positions").addEventListener("click", () => {
   clearTimeout(positionSaveTimer);
   positionSaveTimer = 0;
+  if (viewer.restoringPosition) viewer.beginNavigation();
   clearedReadingPosition = currentFingerprint && viewer.pdf
     ? { fingerprint: currentFingerprint, state: viewer.getState() }
     : null;
   clearReadingPositions();
+  hideReadingNotice();
   const status = $("reading-positions-status");
   status.textContent = t("readingPositionsCleared");
   status.hidden = false;
@@ -4090,10 +3986,7 @@ function applyInterfaceLanguage(locale) {
     toggle.title = t("toggleBranch");
     toggle.setAttribute("aria-label", t("toggleBranch"));
   }
-  const searchList = $("search-list");
-  if (searchList.childNodes?.length) {
-    renderSearchList(searchHits, $("search-input").value, undefined, false);
-  }
+  search.relabel();
   refreshViewerStatus();
   if (askMeterState) renderAskMeter(askMeterState, { remembered: askMeterState.remembered });
   syncAskPlaceholder();

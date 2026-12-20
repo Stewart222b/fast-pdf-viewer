@@ -1031,6 +1031,8 @@ button.doc-title-crumb:hover {
 }
 
 .search-pane-bar .search-count {
+  min-width: 0;
+  overflow-wrap: anywhere;
   flex: 1 1 auto;
 }
 
@@ -1040,6 +1042,54 @@ button.doc-title-crumb:hover {
   align-items: center;
   gap: 2px;
   flex: 0 0 auto;
+}
+
+#search-first-match {
+  width: 100%;
+  margin-bottom: 6px;
+  color: var(--accent);
+  white-space: normal;
+}
+
+#search-first-match[hidden],
+.search-strip[hidden] {
+  display: none;
+}
+
+.search-strip {
+  grid-area: 2 / 1;
+  display: flex;
+  align-items: center;
+  padding: 2px 6px calc(2px + env(safe-area-inset-bottom));
+  gap: 2px;
+  background: var(--sidebar-bg);
+  border-top: 1px solid var(--line);
+}
+
+.search-strip .btn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+#strip-results {
+  flex: 1;
+  min-width: 0;
+  gap: 8px;
+}
+
+#strip-query {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+#strip-count {
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  margin-left: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .search-list {
@@ -2081,9 +2131,20 @@ button.doc-title-crumb:hover {
   padding: 16px 10px;
 }
 
+/* Notices stay relative to the visible reader, outside its scrollport. */
+.viewer-frame {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
 .viewer-wrap {
   position: relative;
-  flex: 1;
+  grid-area: 1 / 1;
   overflow: auto;
   /* Prefetch resizes placeholders manually; disable browser scroll anchoring to avoid double compensation. */
   overflow-anchor: none;
@@ -2102,6 +2163,8 @@ button.doc-title-crumb:hover {
   /* This viewer sizes the page itself; PDF.js default borders would shrink
      the percentage-sized canvas but leave the text viewport unchanged. */
   border: 0;
+  width: calc(var(--pdf-width) * var(--scale-factor));
+  height: calc(var(--pdf-height) * var(--scale-factor));
 }
 
 .page {
@@ -2732,6 +2795,7 @@ html.bubble-edge-resize * {
 
 .reading-notice {
   position: absolute;
+  grid-area: 1 / 1 / 2 / 2;
   z-index: 8;
   right: 16px;
   bottom: 16px;
@@ -3584,6 +3648,29 @@ summary:focus-visible,
 }
 
 @media (max-width: 900px) {
+  .sidebar-head {
+    height: 44px;
+    flex-basis: 44px;
+  }
+
+  .search-box,
+  .search-box input,
+  #search-first-match {
+    min-height: 44px;
+  }
+
+  .search-pane-nav .btn.icon.tiny,
+  #btn-sidebar-close,
+  .search-option,
+  .search-clear {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .search-pane-bar {
+    gap: 4px;
+  }
+
   /* Overlay panel: never squeezes the page to 90px. */
   .sidebar {
     position: absolute;

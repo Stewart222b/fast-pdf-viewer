@@ -1,19 +1,40 @@
 """Run: python3 -m unittest discover -s tests -p 'test_*.py'"""
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from urllib.parse import quote
 from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
 
 SPEC = importlib.util.spec_from_file_location('app', Path(__file__).parents[1] / 'desktop/app.py')
 app = importlib.util.module_from_spec(SPEC)
 sys.modules.setdefault('app', app)
 SPEC.loader.exec_module(app)
+
+
+class DesktopStorageTests(unittest.TestCase):
+    def test_window_reuses_the_app_profile_across_launches(self):
+        from unittest.mock import Mock, patch
+
+        webview = Mock(settings={})
+        with patch.dict(sys.modules, webview=webview), tempfile.TemporaryDirectory() as home:
+            with patch.object(Path, "home", return_value=Path(home)), patch.dict(
+                app.os.environ, {"LOCALAPPDATA": home, "XDG_DATA_HOME": home}
+            ):
+                for port in (17831, 17832):
+                    self.assertTrue(app.open_window(f"http://127.0.0.1:{port}/", "Reader"))
+            first, second = webview.start.call_args_list
+            self.assertIs(first.kwargs.get("private_mode"), False)
+            profile = Path(first.kwargs["storage_path"])
+            self.assertTrue(profile.is_relative_to(home))
+            self.assertIn("fast-pdf-viewer", profile.parts)
+            self.assertEqual(first.kwargs, second.kwargs)
 
 
 class PdfResponseTests(unittest.TestCase):
@@ -38,6 +59,58 @@ class PdfResponseTests(unittest.TestCase):
                         finally:
                             connection.close()
         finally:
+            server.shutdown()
+            server.server_close()
+            app.set_opened(None)
+
+
+class ConnectionReuseTests(unittest.TestCase):
+    def test_disconnected_browser_ends_the_request_loop(self):
+        from unittest.mock import Mock
+
+        handler = app.Handler.__new__(app.Handler)
+        handler.rfile = Mock()
+        for error in (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            with self.subTest(error=error):
+                handler.rfile.readline.side_effect = error
+                handler.handle()
+                self.assertTrue(handler.close_connection)
+        handler.rfile.readline.side_effect = OSError('unexpected I/O failure')
+        with self.assertRaisesRegex(OSError, 'unexpected I/O failure'):
+            handler.handle()
+
+    def test_one_connection_can_serve_modules_and_pdf_ranges(self):
+        server = app.start_server(0, quiet=True)
+        connection = HTTPConnection(*server.server_address, timeout=3)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'reader.pdf'
+                path.write_bytes(b'%PDF-1.7\n')
+                app.set_opened(path)
+                connection.connect()
+                sock = connection.sock
+                requests = [
+                    ('GET', '/js/main.js', {}, 200),
+                    ('GET', '/js/search-panel.js', {}, 200),
+                    ('HEAD', '/opened.pdf', {}, 200),
+                    ('GET', '/opened.pdf', {'Range': 'bytes=0-3'}, 206),
+                    ('GET', '/opened.pdf', {'Range': 'bytes=100-'}, 416),
+                    ('GET', '/api/startup', {}, 200),
+                ]
+                for method, target, headers, status in requests:
+                    with self.subTest(method=method, target=target, status=status):
+                        connection.request(method, target, headers=headers)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, status)
+                        body = response.read()
+                        expected = 0 if method == 'HEAD' else int(response.getheader('Content-Length'))
+                        self.assertEqual(len(body), expected)
+                        if status == 206:
+                            self.assertEqual(body, b'%PDF')
+                        self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+                        self.assertIs(connection.sock, sock)
+        finally:
+            connection.close()
             server.shutdown()
             server.server_close()
             app.set_opened(None)
@@ -137,7 +210,7 @@ class BrowserSetOpenedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             pdf = Path(directory) / 'bench.pdf'
             pdf.write_bytes(b'%PDF-1.4\n')
-            server = ThreadingHTTPServer(('127.0.0.1', 0), BrowserTestHandler)
+            server = app.ViewerHTTPServer(('127.0.0.1', 0), BrowserTestHandler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -153,7 +226,7 @@ class BrowserSetOpenedTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 data = json.loads(response.read().decode())
                 self.assertTrue(data['ok'])
-                self.assertEqual(app.opened['path'], str(pdf))
+                self.assertEqual(app.opened['path'], str(pdf.resolve()))
                 connection.close()
             finally:
                 server.shutdown()
@@ -206,15 +279,41 @@ class DocumentRecoveryTests(unittest.TestCase):
 
 
 class ServerBindTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'POSIX address reuse')
+    def test_quick_restart_keeps_the_reading_origin_after_client_disconnect(self):
+        first = app.start_server(0, quiet=True)
+        port = first.server_port
+        connection = HTTPConnection(*first.server_address, timeout=3)
+        try:
+            # Even a client that requests a server-side close must not force
+            # the next window to start on a different localStorage origin.
+            connection.request('GET', '/api/startup', headers={'Connection': 'close'})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            response.read()
+            if connection.sock is not None:
+                self.assertEqual(connection.sock.recv(1), b'')
+        finally:
+            connection.close()
+            first.shutdown()
+            first.server_close()
+        with app.ViewerHTTPServer(('127.0.0.1', port), app.Handler) as reopened:
+            self.assertEqual(reopened.server_port, port)
+
     def test_busy_port_falls_back_instead_of_sharing(self):
         first = app.start_server(0, quiet=True)
         try:
             port = first.server_address[1]
-            second = app.start_server(port, quiet=True)
+            message = StringIO()
+            with redirect_stderr(message):
+                second = app.start_server(port)
             try:
                 self.assertNotEqual(second.server_address[1], port)
-                self.assertFalse(first.allow_reuse_address)
-                self.assertFalse(second.allow_reuse_address)
+                self.assertIn(str(second.server_address[1]), message.getvalue())
+                self.assertIn("不同端口的阅读进度和设置相互独立", message.getvalue())
+                for listener in (first, second):
+                    self.assertFalse(getattr(listener, 'allow_reuse_port', False))
+                    self.assertEqual(listener.allow_reuse_address, os.name == 'posix')
             finally:
                 second.shutdown()
                 second.server_close()

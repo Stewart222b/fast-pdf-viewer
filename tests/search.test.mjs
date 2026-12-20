@@ -131,3 +131,43 @@ test('matchRects skips text divs that have no measurable text node', () => {
   };
   assert.deepEqual(matchRects(mapping, layer, 0, 3), []);
 });
+
+test('ordinary runs need no per-character maps, even on long pages', () => {
+  const text = 'Clock mode and power registers. '.repeat(1000);
+  const page = buildTextIndex({items:[item(text)]});
+  assert.equal(page.text, text);
+  assert.ok(JSON.stringify(page).length < text.length + 256);
+  const hits = searchDocument([{pageNumber: 1, ...page}], 'registers');
+  assert.equal(hits.length, 1000);
+  assert.equal(hits.at(-1).offset, text.lastIndexOf('registers'));
+});
+
+test('mixed text maps both ends through removed characters and synthetic breaks', () => {
+  const parts = ['fast  ', ' clock', 'A\u00adB café ﬃ', 'inter-', 'nation-', 'al', '中文', '搜索', 'test\u00ad'];
+  const items = parts.map(str => item(str, 0, true));
+  const raw = parts.join('');
+  for (const [q, source] of [
+    ['fast clock', 'fast   clock'], ['clock A', 'clockA'], ['AB', 'A\u00adB'],
+    ['ffi international', 'ﬃinter-nation-al'], ['international', 'inter-nation-al'],
+    ['al 中文搜索 test', 'al中文搜索test'], ['test', 'test'],
+  ]) {
+    const { hits } = search(items, q);
+    assert.equal(hits.length, 1, q);
+    assert.equal(hits[0].offset, raw.indexOf(source), q);
+    assert.equal(hits[0].length, source.length, q);
+  }
+});
+
+test('technical tables, fullwidth punctuation and ligatures keep their exact source ranges', () => {
+  const line = '寄存器Ａ，时钟模式。   0x04   Conﬁguration – réglage';
+  const items = [item(line, 0, true), item('next')];
+  for (const [query, expected] of [
+    ['A,时钟', 'Ａ，时钟'], ['。 0x04 config', '。   0x04   Conﬁg'],
+    ['fi', 'ﬁ'], ['réglage next', 'réglagenext'],
+  ]) {
+    const { hits } = search(items, query);
+    assert.equal(hits.length, 1, query);
+    assert.equal(hits[0].offset, (line + 'next').indexOf(expected), query);
+    assert.equal(hits[0].length, expected.length, query);
+  }
+});

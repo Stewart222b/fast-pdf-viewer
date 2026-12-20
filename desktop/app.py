@@ -32,13 +32,32 @@ OPENED_PATH = re.compile(r"^/opened(?:/([0-9a-f]{32})\.pdf|\.pdf)$")
 
 
 class ViewerHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = False
+    # ES module imports arrive in bursts, before the accept loop can drain them.
+    request_queue_size = 64
+    # A port change loses access to the previous localStorage origin.
+    # Rebind during TIME_WAIT on POSIX without sharing an active listener.
+    # Windows address reuse can also take over a live binding.
+    allow_reuse_address = os.name == "posix"
+    allow_reuse_port = False
     daemon_threads = True
 
 
 class Handler(SimpleHTTPRequestHandler):
+    # Reuse connections across module imports and PDF range requests. Avoid
+    # delaying small responses and bound how long idle workers stay around.
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 20
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(WEB), **kwargs)
+
+    def handle(self) -> None:
+        # Browser tabs may close between requests or cancel a PDF range mid-write.
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
         sys.stderr.write("[http] " + (format % args) + "\n")
@@ -130,15 +149,14 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             source.seek(start)
             remaining = end - start + 1
-            try:
-                while remaining > 0:
-                    chunk = source.read(min(256 * 1024, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass  # Expected when pdf.js cancels an obsolete range request.
+            while remaining > 0:
+                chunk = source.read(min(256 * 1024, remaining))
+                if not chunk:
+                    # A truncated file cannot satisfy the declared length.
+                    self.close_connection = True
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     def _json(self, payload: dict, status: int = 200) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -185,7 +203,8 @@ def start_server(port: int = DEFAULT_PORT, *, quiet: bool = False) -> ThreadingH
     bound_port = httpd.server_address[1]
     if not quiet and preferred not in (0, bound_port):
         print(
-            f"警告：端口 {preferred} 已被占用，已改用 {bound_port}。",
+            f"警告：端口 {preferred} 已被占用，已改用 {bound_port}。"
+            "不同端口的阅读进度和设置相互独立。",
             file=sys.stderr,
         )
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -261,6 +280,16 @@ class Bridge:
         return webbrowser.open(file_path.resolve().as_uri())
 
 
+def webview_profile() -> Path:
+    if sys.platform == "win32":
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return root / "fast-pdf-viewer" / "webview"
+
+
 def open_window(url: str, title: str) -> bool:
     try:
         import webview
@@ -279,7 +308,8 @@ def open_window(url: str, title: str) -> bool:
         background_color="#12141A",
         text_select=True,
     )
-    webview.start()
+    # Private mode clears the local storage used for preferences and reading progress.
+    webview.start(private_mode=False, storage_path=str(webview_profile()))
     return True
 
 
@@ -294,19 +324,19 @@ def main() -> None:
     url = f"http://{host}:{port}/"
     print(f"Fast PDF Viewer – AI Translation running at {url}", flush=True)
 
-    if not args.browser:
-        if open_window(url, "Fast PDF Viewer – AI Translation"):
-            httpd.shutdown()
-            return
-        print("未安装 pywebview，改为打开浏览器。可运行: pip install -r requirements.txt")
-
-    webbrowser.open(url)
     try:
+        if not args.browser:
+            if open_window(url, "Fast PDF Viewer – AI Translation"):
+                return
+            print("未安装 pywebview，改为打开浏览器。可运行: pip install -r requirements.txt")
+
+        webbrowser.open(url)
         threading.Event().wait()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.shutdown()
+        httpd.server_close()
 
 
 if __name__ == "__main__":

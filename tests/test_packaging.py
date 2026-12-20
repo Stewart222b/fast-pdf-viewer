@@ -27,6 +27,7 @@ class WheelPackagingTests(unittest.TestCase):
             with zipfile.ZipFile(wheels[0]) as archive:
                 names = archive.namelist()
             self.assertIn('desktop/web/index.html', names)
+            self.assertIn('desktop/web/js/search-panel.js', names)
             self.assertIn('desktop/samples/demo.pdf', names)
 
     def test_installed_layout_resolves_web_dir(self):
@@ -60,7 +61,7 @@ class WheelPackagingTests(unittest.TestCase):
             spec.loader.exec_module(app)
             self.assertTrue(app.WEB.is_dir())
             self.assertTrue((app.WEB / 'index.html').is_file())
-            self.assertEqual(app.WEB, target / 'desktop' / 'web')
+            self.assertEqual(app.WEB, target.resolve() / 'desktop' / 'web')
 
 
 if __name__ == '__main__':

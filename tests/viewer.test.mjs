@@ -13,21 +13,26 @@ function layer() {
   return { ownerDocument: { createRange: () => ({ setStart() {}, setEnd() {}, getClientRects: () => [{left:10,top:700,width:10,height:10}] }) }, getBoundingClientRect: () => ({left:0,top:0}), children: [], style: { setProperty() {} }, replaceWith() {}, replaceChildren() { this.children = []; }, appendChild(el) { this.children.push(el); } };
 }
 function pageElement() {
-  const layers = { '.hlLayer': layer(), '.textLayer': layer(), '.linkLayer': layer(), canvas: { style: {}, replaceWith(canvas) { layers.canvas = canvas; }, getContext() { return {}; } } };
-  return { dataset: {}, style: { setProperty() {} }, offsetTop: 100, offsetLeft: 0, querySelector: name => layers[name] };
+  const layers = { '.hlLayer': layer(), '.textLayer': layer(), '.linkLayer': layer(), canvas: { style: {}, replaceWith(canvas) { canvas.replaceWith = this.replaceWith; layers.canvas = canvas; }, getContext() { return {}; } } };
+  return { dataset: {}, style: { setProperty(key, value) { this[key] = value; } }, offsetTop: 100, offsetLeft: 0, querySelector: name => layers[name], replaceChildren() { for (const key of Object.keys(layers)) delete layers[key]; } };
 }
 async function setup(load = () => { throw new Error('unexpected load'); }) {
   const context = vm.createContext({
     URL, console, setTimeout, clearTimeout,
     window: { devicePixelRatio: 1 },
+    IntersectionObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe() {}
+      disconnect() {}
+    },
     document: { createElement: () => ({ style: {}, listeners: {}, getContext() { return {}; }, addEventListener(type, fn) { this.listeners[type] = fn; }, href: '' }) },
     requestAnimationFrame: f => f(),
   });
   const mock = new vm.SyntheticModule(['getDocument', 'GlobalWorkerOptions', 'TextLayer', 'TextLayerBuilder', 'setLayerDimensions'], function () {
     this.setExport('getDocument', load);
     this.setExport('GlobalWorkerOptions', {});
-    this.setExport('TextLayerBuilder', class { div = { style: { setProperty() {} } }; constructor({highlighter}) { highlighter.setTextMapping([{isConnected:true,firstChild:{}}], ["ABC"]); } async render() {} cancel() {} });
-    this.setExport('TextLayer', class { async render() {} cancel() {} });
+    this.setExport('TextLayerBuilder', class { div = { style: { setProperty() {} } }; constructor({highlighter}) { highlighter.setTextMapping([{isConnected:true,firstChild:{}}], ["ABC"]); } async render() {} hide() {} cancel() {} });
+    this.setExport('TextLayer', class { async render() {} hide() {} cancel() {} });
     this.setExport('setLayerDimensions', () => {});
   }, { context });
   const modules = new Map();
@@ -45,13 +50,13 @@ async function setup(load = () => { throw new Error('unexpected load'); }) {
   const History = (await module('history')).namespace.ViewHistory;
   const history = new History();
   const wrapEl = { scrollTop: 0, scrollLeft: 0, clientHeight: 500, removeEventListener() {}, addEventListener() {}, scrollTo(p) { this.scrollTop = p.top ?? this.scrollTop; this.scrollLeft = p.left ?? this.scrollLeft; } };
-  const viewer = new Viewer({ pagesEl: { replaceChildren() {} }, wrapEl, history });
+  const viewer = new Viewer({ pagesEl: { style: { setProperty() {} }, replaceChildren() {} }, wrapEl, history });
   viewer.textMappings.set(1, {entries:[{div:{isConnected:true,firstChild:{}},start:0,end:3}]});
   viewer.textMappings.set(2, {entries:[{div:{isConnected:true,firstChild:{}},start:0,end:3}]});
   viewer.buildPlaceholders = () => { viewer.pageEls = Array.from({ length: viewer.pageCount }, pageElement); };
   viewer.setZoom = () => {};
   viewer.observe = () => {};
-  return { viewer, history, wrapEl, document: context.document };
+  return { viewer, history, wrapEl, document: context.document, window: context.window };
 }
 const content = text => ({ items: [{ str: text, width: text.length * 10, height: 10, transform: [10, 0, 0, 10, 0, 700] }] });
 const viewport = { width: 600, height: 800, scale: 1, convertToViewportPoint: (x, y) => [x, y] };
@@ -195,7 +200,7 @@ test('stale index cannot write text into the next document', async () => {
   viewer.close(); viewer.pdf = pdf('B');
   await viewer.indexText(); waiting.resolve(content('A')); await indexing;
   assert.equal(viewer.pageTexts[0].text, 'B');
-  assert.equal(viewer.textContents.has(1), false);
+  assert.equal(viewer.textMappings.has(1), false);
 });
 
 test('close resets document state and releases loading resources', async () => {
@@ -224,7 +229,6 @@ test('old render waiting for a page never starts drawing after close', async () 
 test('clearing or changing hits removes highlights from previous pages', async () => {
   const { viewer } = await setup();
   viewer.pdf = pdf('ABC'); viewer.pageEls = [pageElement(), pageElement()];
-  viewer.textContents.set(1, content('ABC')); viewer.textContents.set(2, content('ABC'));
   viewer.jumpToHit = async () => {};
   await viewer.showHits([{ pageNumber: 1, offset: 0, length: 1 }], 'A');
   assert.equal(viewer.pageEls[0].querySelector('.hlLayer').children.length, 1);
@@ -237,7 +241,7 @@ test('clearing or changing hits removes highlights from previous pages', async (
 test('late highlight painting cannot resurrect a cleared query', async () => {
   const { viewer } = await setup(); const waiting = deferred();
   viewer.pdf = { getPage: () => waiting.promise }; viewer.pageEls = [pageElement()];
-  viewer.textContents.set(1, content('A')); viewer.jumpToHit = async () => {};
+  viewer.jumpToHit = async () => {};
   const old = viewer.showHits([{ pageNumber: 1, offset: 0, length: 1 }], 'A');
   await viewer.showHits([], ''); waiting.resolve({ getViewport: () => viewport }); await old;
   assert.equal(viewer.pageEls[0].querySelector('.hlLayer').children.length, 0);
@@ -316,15 +320,17 @@ test('page cache evicts offscreen canvases and retains visible pages', async () 
   let cleaned = 0;
   for (let i = 1; i <= 12; i++) {
     viewer.renderedPages.set(i, { cleanup() { cleaned++; } });
-    viewer.textContents.set(i, content('test'));
+    viewer.textMappings.set(i, { entries: [] });
   }
+  const evicted = viewer.pageEls[0].querySelector("canvas");
   wrapEl.scrollTop = 10 * 900;
   viewer.trimCache();
   assert.equal(viewer.renderedPages.size, 8);
   assert.equal(cleaned, 4);
-  assert.equal(viewer.pageEls[0].querySelector('canvas').width, 0);
+  assert.equal(evicted.width, 0);
+  assert.equal(viewer.pageEls[0].querySelector('canvas'), undefined);
   assert.equal(viewer.renderedPages.has(11), true);
-  assert.equal(viewer.textContents.has(1), false);
+  assert.equal(viewer.textMappings.has(1), false);
 });
 
 test('index exposes early page results while a later page is still pending', async () => {
@@ -343,7 +349,6 @@ test('index exposes early page results while a later page is still pending', asy
 test('highlight refresh without jump does not cancel an in-flight search jump', async () => {
   const { viewer, wrapEl } = await setup();
   viewer.pdf = pdf('ABC'); viewer.pageCount = 1; viewer.pageEls = [pageElement()];
-  viewer.textContents.set(1, content('ABC'));
   wrapEl.scrollTop = 20;
   viewer.hits = [{ pageNumber: 1, offset: 1, length: 1 }];
   viewer.query = 'B';
@@ -370,7 +375,6 @@ test('highlight refresh without jump does not cancel an outline destination', as
   viewer.pdf = { getDestination: () => waiting.promise, getPage: async () => page };
   viewer.pageCount = 3;
   viewer.pageEls = [pageElement(), pageElement(), pageElement()];
-  viewer.textContents.set(1, content('A'));
   const dest = viewer.goToDest('outline', true);
   await viewer.showHits([{ pageNumber: 1, offset: 0, length: 1 }], 'A', 0, { jump: false });
   waiting.resolve([2]);
@@ -461,7 +465,8 @@ test('setPageSize keeps scroll anchored when a page above the viewport grows', a
   viewer.zoom = 1;
   viewer.pageSizes = [{ width: 600, height: 400 }, { width: 600, height: 400 }];
   const second = pageElement();
-  second.offsetTop = 400;
+  // Mirror normal flow: resizing the first placeholder moves the next one.
+  Object.defineProperty(second, 'offsetTop', { get: () => viewer.pageSizes[0].height });
   second.offsetHeight = 400;
   viewer.pageEls = [pageElement(), second];
   wrapEl.scrollTop = 500;
@@ -482,16 +487,21 @@ test('setPageSize does not shift scroll when the resized page is below the viewp
 });
 
 test('each page placeholder uses its own viewport size', async () => {
-  const { viewer } = await setup();
-  viewer.pageCount = 2;
-  viewer.zoom = 1;
+  const { viewer, document } = await setup();
+  viewer.pageCount = 3;
   viewer.pageSizes = [{ width: 400, height: 600 }, { width: 800, height: 400 }];
-  viewer.pageEls = [pageElement(), pageElement()];
-  viewer.applyPageLayout();
-  assert.equal(viewer.pageEls[0].style.width, '400px');
-  assert.equal(viewer.pageEls[0].style.height, '600px');
-  assert.equal(viewer.pageEls[1].style.width, '800px');
-  assert.equal(viewer.pageEls[1].style.height, '400px');
+  document.createDocumentFragment = () => ({ appendChild() {} });
+  document.createElement = tag => {
+    assert.equal(tag, 'div', 'canvas allocated before rendering');
+    return { dataset: {}, style: { setProperty(key, value) { this[key] = value; } } };
+  };
+  Object.getPrototypeOf(viewer).buildPlaceholders.call(viewer);
+  assert.equal(viewer.pageEls.length, 3);
+  assert.equal(viewer.pageEls[2].innerHTML, undefined);
+  assert.equal(viewer.pageEls[0].style['--pdf-width'], '400px');
+  assert.equal(viewer.pageEls[0].style['--pdf-height'], '600px');
+  assert.equal(viewer.pageEls[1].style['--pdf-width'], '800px');
+  assert.equal(viewer.pageEls[1].style['--pdf-height'], '400px');
 });
 
 test('getDocument receives the ICC profile URL with other pdf.js asset URLs', async () => {
@@ -904,7 +914,7 @@ test('visible render scan finishes layout reads before any layer mutation', asyn
   }
   viewer.renderPage = async () => { started = true; };
   await viewer.renderVisible();
-  assert.equal(reads, 779);
+  assert.ok(reads > 0 && reads < 20, `read ${reads} page positions`);
   assert.equal(started, true);
 });
 
@@ -923,4 +933,371 @@ test('zoom animation reads all destination rectangles before starting animations
   });
   viewer.animateZoomRects(previous);
   assert.equal(viewer.zoomAnimations.size, 3);
+});
+
+test('reading and scrolling near the end of a mixed-size document avoid a full scan', async () => {
+  const { viewer, wrapEl } = await setup();
+  viewer.pageCount = 8000;
+  let top = 16, reads = 0;
+  viewer.pageEls = manyPages(viewer.pageCount);
+  for (const [index, el] of viewer.pageEls.entries()) {
+    const y = top;
+    Object.defineProperty(el, 'offsetTop', { get() { reads++; return y; } });
+    el.offsetHeight = index % 2 ? 700 : 550;
+    top += el.offsetHeight + 12;
+  }
+  wrapEl.scrollTop = viewer.pageEls[7890].offsetTop - 64;
+  assert.equal(viewer.getReadingPoint().page, 7891);
+  wrapEl.scrollTop--;
+  assert.equal(viewer.getReadingPoint().page, 7890);
+  viewer.onScroll();
+  clearTimeout(viewer.scrollTimer);
+  assert.equal(viewer.currentPage, 7891);
+  const pages = [];
+  viewer.renderPage = n => pages.push(n);
+  await viewer.renderVisible();
+  assert.deepEqual(pages, [7889, 7890, 7891, 7892]);
+  assert.ok(reads < 100, `read ${reads} page positions`);
+});
+
+test('size prefetch skips layout reads and preserves a matching rendered page', async () => {
+  const { viewer } = await setup();
+  viewer.zoom = 1.25;
+  const el = pageElement();
+  el.dataset.renderedZoom = '1.250';
+  Object.defineProperty(el, 'offsetHeight', { get() { throw Error('forced layout'); } });
+  viewer.pageEls = [el];
+  const size = { width: 612, height: 792, viewBox: [0, 0, 612, 792] };
+  viewer.setPageSize(0, size);
+  assert.equal(viewer.pageSizes[0], size);
+  assert.equal(el.dataset.renderedZoom, '1.250');
+});
+
+test('raster rendering lets the PDF.js text layer handle extraction', async () => {
+  const { viewer } = await setup();
+  const page = await pdf('ABC').getPage(1);
+  page.getTextContent = () => { throw Error('redundant extraction'); };
+  viewer.pdf = { getPage: async () => page };
+  viewer.pageEls = [pageElement()];
+  await viewer.renderPage(1);
+  assert.equal(viewer.textMappings.get(1).entries[0].end, 3);
+});
+
+test('cached hit navigation reuses measured boxes for unsorted citations and releases them on clear', async () => {
+  const { viewer } = await setup();
+  viewer.pdf = pdf('ABC');
+  viewer.pageCount = 2;
+  viewer.pageEls = manyPages(2);
+  let reads = 0;
+  for (let i = 1; i <= 2; i++) {
+    viewer.pageEls[i - 1].dataset.renderedZoom = '1.000';
+    viewer.renderedPages.set(i, {});
+    const layer = viewer.pageEls[i - 1].querySelector('.hlLayer');
+    layer.getBoundingClientRect = () => { reads++; return {top: 0, left: 0}; };
+  }
+  await viewer.showHits([2, 1, 2].map((pageNumber, offset) => ({pageNumber, offset, length: 1})), 'A');
+  const boxes = viewer.pageEls[1].querySelector('.hlLayer').children;
+  const measured = reads;
+  assert.equal(boxes[0].className, 'hl current');
+  await viewer.jumpToHit(1);
+  assert.equal(boxes[0].className, 'hl');
+  await viewer.jumpToHit(2);
+  assert.equal(boxes[1].className, 'hl current');
+  assert.equal(reads, measured);
+  viewer.clearHits();
+  assert.equal(viewer.highlightedPages.size, 0);
+  assert.equal(viewer.pageEls[1].querySelector('.hlLayer').children.length, 0);
+});
+
+test('a cancelled first render cannot strand its canvas outside the cache', async () => {
+  const { viewer } = await setup();
+  const pending = deferred(), started = deferred();
+  const page = await pdf('ABC').getPage(1);
+  page.getAnnotations = () => { started.resolve(); return pending.promise; };
+  viewer.pdf = { getPage: async () => page };
+  viewer.pageEls = manyPages(2);
+  viewer.maxCachedPages = 1;
+  const first = viewer.renderPage(2);
+  await started.promise;
+  viewer.zoomPending = true;
+  pending.resolve([]);
+  await first;
+  viewer.zoomPending = false;
+  await viewer.renderPage(1);
+  assert.equal(viewer.textLayers.has(2), false);
+  assert.equal(viewer.textMappings.has(2), false);
+  assert.equal(viewer.pageEls[1].querySelector('canvas')?.width || 0, 0);
+});
+
+test('reapplying the same fit after layout leaves rendered pages intact unless DPR changes', async () => {
+  const { viewer, wrapEl, window } = await setup();
+  viewer.pdf = pdf('ABC');
+  viewer.pageEls = manyPages(1);
+  viewer.pageSizes = [viewport];
+  wrapEl.clientWidth = 850;
+  const fit = () => Object.getPrototypeOf(viewer).setZoom.call(viewer, 'page-fit', {silent: true});
+  fit();
+  await viewer.renderVisible();
+  const first = viewer.pageEls[0].querySelector('canvas');
+  fit();
+  await viewer.renderVisible();
+  assert.ok(first === viewer.pageEls[0].querySelector('canvas'));
+  window.devicePixelRatio = 2;
+  fit();
+  await viewer.renderVisible();
+  assert.ok(first !== viewer.pageEls[0].querySelector('canvas'));
+});
+
+test('fast scrolling cancels obsolete prefetch but never a pending search target', async () => {
+  const { viewer } = await setup();
+  viewer.pageEls = manyPages(3);
+  const pending = [deferred(), deferred()];
+  const started = [deferred(), deferred()];
+  const cancelled = [], cleaned = [], canvases = [];
+  viewer.pdf = { getPage: async n => ({
+    getViewport: () => viewport,
+    getAnnotations: async () => [],
+    cleanup() { cleaned.push(n); },
+    render({ canvas }) {
+      canvases[n] = canvas;
+      started[n - 1].resolve();
+      return { promise: pending[n - 1].promise, cancel() { cancelled.push(n); } };
+    },
+  }) };
+  Object.getPrototypeOf(viewer).observe.call(viewer);
+  const observe = isIntersecting => viewer.observer.callback(
+    viewer.pageEls.slice(0, 2).map(target => ({ target, isIntersecting })),
+  );
+  observe(true);
+  await Promise.all(started.map(item => item.promise));
+  const first = viewer.renderJobs.get(1).promise;
+  viewer.hits = [{ pageNumber: 2, offset: 0, length: 1 }];
+  const jump = viewer.jumpToHit(0);
+  observe(false);
+  for (const item of pending) item.resolve();
+  await Promise.all([first, jump]);
+  assert.deepEqual(cancelled, [1]);
+  assert.deepEqual(cleaned, [1]);
+  assert.equal(canvases[1].width, 0);
+  assert.equal(canvases[1].height, 0);
+  assert.ok(canvases[2].width > 0 && canvases[2].height > 0);
+  assert.equal(viewer.currentPage, 2);
+  assert.equal(viewer.renderedPages.has(1), false);
+  assert.equal(viewer.renderedPages.has(2), true);
+});
+
+test('newly indexed pages reuse earlier search highlights without measuring them again', async () => {
+  const { viewer } = await setup();
+  viewer.pageEls = manyPages(2);
+  viewer.renderedPages.set(1, {});
+  viewer.renderedPages.set(2, {});
+  const first = { pageNumber: 1, offset: 0, length: 1 };
+  const second = { pageNumber: 2, offset: 1, length: 1 };
+  await viewer.showHits([first], 'A', 0, { jump: false });
+  const box = viewer.highlightAt(0).boxes[0];
+  const layer = viewer.pageEls[0].querySelector('.hlLayer');
+  layer.getBoundingClientRect = () => { throw Error('measured unchanged page'); };
+  await viewer.showHits([first, second], 'A', 0, { jump: false, appendOnly: true });
+  assert.equal(viewer.highlightAt(0).boxes[0], box);
+  assert.equal(box.className, 'hl current');
+  assert.equal(viewer.highlightAt(1).boxes[0].className, 'hl');
+  assert.equal(viewer.hitIndicesByPage.get(1).length, 1);
+});
+
+function mixedLayout(viewer, wrapEl) {
+  const portrait = { width: 600, height: 800, viewBox: [0, 0, 600, 800] };
+  wrapEl.clientWidth = 1048;
+  wrapEl.clientHeight = 648;
+  viewer.pageCount = 5;
+  viewer.baseWidth = 600;
+  viewer.baseHeight = 800;
+  viewer.pageSizes = [portrait];
+  viewer.pageEls = Array.from({ length: 5 }, (_, i) => {
+    const el = pageElement();
+    Object.defineProperty(el, 'offsetTop', { get() {
+      let top = 16;
+      for (let n = 1; n <= i; n++) top += 12 + viewer.pageLayout(n).height * viewer.zoom;
+      return top;
+    } });
+    return el;
+  });
+  delete viewer.setZoom;
+  viewer.renderVisible = async () => {};
+  viewer.pdf = { getPage: async () => ({getViewport: () => portrait}) };
+  viewer.setZoom('150', {silent: true});
+}
+
+test('restore uses the target page before earlier page dimensions are known', async () => {
+  const { viewer, wrapEl } = await setup();
+  mixedLayout(viewer, wrapEl);
+  const saved = {page: 4, zoom: '150', anchor: {page: 4, pdfX: 300, pdfY: 700, scrollTop: 2538}};
+  await viewer.applyReadingPosition(saved);
+  assert.equal(viewer.getReadingPoint().page, 4);
+  assert.equal(viewer.getReadingPoint().pdfY, 700);
+  for (const index of [1, 2]) {
+    viewer.setPageSize(index, {width: 600, height: 400, viewBox: [0, 0, 600, 400]});
+    assert.equal(viewer.getReadingPoint().page, 4);
+    assert.equal(viewer.getReadingPoint().pdfY, 700);
+  }
+});
+
+test('a pending restore cannot save a placeholder or win over manual navigation', async () => {
+  const { viewer, wrapEl } = await setup();
+  mixedLayout(viewer, wrapEl);
+  const late = deferred();
+  viewer.pdf.getPage = () => late.promise;
+  const restoring = viewer.applyReadingPosition({page: 5, zoom: '150', anchor: {page: 5, pdfX: 300, pdfY: 230}});
+  assert.equal(viewer.restoringPosition, true);
+  viewer.goToPage(2, {push:true});
+  late.resolve({getViewport: () => viewer.pageSizes[0]});
+  assert.equal(await restoring, false);
+  assert.equal(viewer.restoringPosition, false);
+  assert.equal(viewer.getReadingPoint().page, 2);
+});
+
+test('explicit jumps recompute fit for the destination, including unknown dimensions and history', async () => {
+  const { viewer, wrapEl, history } = await setup();
+  mixedLayout(viewer, wrapEl);
+  const landscape = {width: 1200, height: 400, viewBox: [0, 0, 1200, 400]};
+  viewer.pdf.getPage = async n => ({getViewport: () => n === 4 ? landscape : viewer.pageSizes[0]});
+  viewer.setZoom('page-width', {silent: true});
+  history.reset(viewer.getState());
+  await viewer.goToPage(4, {push:true});
+  assert.equal(viewer.zoom, 1000 / 1200);
+  viewer.setZoom('page-fit', {silent: true});
+  await viewer.goToPage(5, {push:true});
+  assert.equal(viewer.zoom, 600 / 800);
+  viewer.back();
+  assert.equal(viewer.currentPage, 4);
+  assert.equal(viewer.zoom, 1000 / 1200);
+  viewer.forward();
+  assert.equal(viewer.zoom, 600 / 800);
+  viewer.setZoom('175', {silent: true});
+  viewer.goToPage(4, {push:true});
+  assert.equal(viewer.zoom, 1.75);
+});
+
+test('search while zoom is settling waits for the final text layer, latest jump wins', async () => {
+  const { viewer, wrapEl } = await setup();
+  mixedLayout(viewer, wrapEl);
+  viewer.pdf = pdf('ABC');
+  viewer.hits = [1, 2, 3].map(pageNumber => ({pageNumber, offset: 0, length: 1}));
+  viewer.query = 'A';
+  viewer.hitIndex = 0;
+  viewer.setZoom('175');
+  const first = viewer.jumpToHit(1);
+  const last = viewer.jumpToHit(2);
+  viewer.setZoom('200');
+  await Promise.all([first, last]);
+  assert.equal(viewer.currentPage, 3);
+  assert.equal(viewer.pageEls[2].dataset.renderedZoom, '2.000');
+  assert.equal(wrapEl.scrollTop, viewer.pageEls[2].offsetTop + 700 - 64);
+});
+
+test('history restores the search cursor and painted boxes only within the same search', async () => {
+  const { viewer, wrapEl, history } = await setup();
+  mixedLayout(viewer, wrapEl);
+  viewer.pdf = pdf('ABC');
+  const hits = [1, 2, 3].map(pageNumber => ({pageNumber, offset: 0, length: 1}));
+  history.reset(viewer.getState());
+  await viewer.showHits(hits, 'A');
+  await viewer.jumpToHit(1, {push:true});
+  await viewer.jumpToHit(2, {push:true});
+  viewer.back();
+  assert.equal(viewer.currentPage, 2);
+  assert.equal(viewer.hitIndex, 1);
+  assert.equal(viewer.highlightAt(1).boxes[0].className, 'hl current');
+  assert.equal(viewer.highlightAt(2).boxes[0].className, 'hl');
+  viewer.forward();
+  assert.equal(viewer.hitIndex, 2);
+  await viewer.showHits(hits, 'A', 0, {jump:true});
+  viewer.back();
+  assert.equal(viewer.hitIndex, 0, 'a new query or option change must not resurrect an old cursor');
+});
+
+test('a late measurement preserves the position within the page being read', async () => {
+  const { viewer, wrapEl } = await setup();
+  mixedLayout(viewer, wrapEl);
+  viewer.goToPage(2, { instant: true });
+  wrapEl.scrollTop += 100;
+  const original = wrapEl.scrollTop;
+  const anchor = viewer.captureScrollAnchor();
+  viewer.setPageSize(1, { width: 800, height: 600, viewBox: [0, 0, 600, 800], rotation: 90 });
+  assert.equal(wrapEl.scrollTop, original);
+  viewer.setPageSize(0, { width: 600, height: 400, viewBox: [0, 0, 600, 400] });
+  const adjusted = wrapEl.scrollTop;
+  wrapEl.scrollTop = 0;
+  viewer.restoreScrollAnchor(anchor);
+  assert.equal(wrapEl.scrollTop, adjusted, 'unmeasured anchors are relative to the target page');
+});
+
+test('rotated document coordinates survive a resized automatic fit', async () => {
+  const { viewer, wrapEl } = await setup();
+  mixedLayout(viewer, wrapEl);
+  viewer.pageSizes[2] = { width: 800, height: 600, viewBox: [0, 0, 600, 800], rotation: 90 };
+  viewer.setZoom('page-width', { silent: true });
+  await viewer.goToPage(3, { instant: true });
+  wrapEl.scrollTop += 250;
+  const state = viewer.getState();
+  wrapEl.clientWidth -= 160;
+  await viewer.applyReadingPosition(state);
+  const after = viewer.getState();
+  assert.equal(after.page, 3);
+  assert.equal(viewer.zoom, (wrapEl.clientWidth - 48) / 800);
+  assert.ok(Math.abs(after.anchor.pdfX - state.anchor.pdfX) < 1);
+  assert.ok(Math.abs(after.anchor.pdfY - state.anchor.pdfY) < 1);
+});
+
+test('manual scrolling while a zoom is pending cancels the search jump', async () => {
+  const { viewer, wrapEl } = await setup();
+  mixedLayout(viewer, wrapEl);
+  viewer.pdf = pdf('ABC');
+  viewer.hits = [1, 2].map(pageNumber => ({pageNumber, offset: 0, length: 1}));
+  viewer.query = 'A';
+  viewer.hitIndex = 0;
+  viewer.setZoom('175');
+  const request = viewer.jumpToHit(1);
+  viewer.onUserNavigation({ type: 'wheel' });
+  wrapEl.scrollTop = 220;
+  await request;
+  assert.equal(viewer.resumeZoomJump, null);
+  assert.equal(viewer.currentPage, 1);
+  assert.equal(viewer.hitIndex, 0);
+  assert.equal(wrapEl.scrollTop, 220);
+  viewer.close();
+});
+
+test('showing an empty in-progress search does not count as navigating away from it', async () => {
+  const { viewer } = await setup();
+  viewer.clearHits();
+  const origin = viewer.navigationGeneration;
+  await viewer.showHits([], 'unindexed', -1, { jump: true, session: {} });
+  assert.equal(viewer.navigationGeneration, origin);
+});
+
+test('fractional placeholder heights do not accumulate scroll rounding across hundreds of pages', async () => {
+  const { viewer, wrapEl } = await setup();
+  let y = 0;
+  Object.defineProperty(wrapEl, 'scrollTop', {
+    get: () => y,
+    set: value => { y = Math.round(value); },
+  });
+  viewer.zoom = 1.835;
+  viewer.pageCount = viewer.currentPage = 300;
+  viewer.pageSizes = new Array(viewer.pageCount);
+  viewer.pageEls = Array.from({ length: viewer.pageCount }, (_, i) => {
+    const el = pageElement();
+    Object.defineProperty(el, 'offsetTop', { get() {
+      let top = 16;
+      for (let n = 1; n <= i; n++) top += 10 + viewer.pageLayout(n).height * viewer.zoom;
+      return Math.round(top);
+    } });
+    return el;
+  });
+  const target = viewer.pageEls.at(-1);
+  wrapEl.scrollTop = target.offsetTop + 84;
+  for (let i = 1; i < viewer.pageCount - 1; i++) {
+    viewer.setPageSize(i, { width: 600, height: 900 });
+  }
+  assert.equal(wrapEl.scrollTop - target.offsetTop, 84);
 });

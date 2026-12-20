@@ -98,6 +98,8 @@ try {
 
   await send('Runtime.enable');
   await send('Page.enable');
+  await send('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await send('Page.bringToFront');
   await send('Page.addScriptToEvaluateOnNewDocument', { source: PROBE_SCRIPT });
 
   async function openPdf(pdfPath) {
@@ -211,11 +213,34 @@ try {
       await drag(route);
       const selected = await assertStableAfterMouseup(`toc-${zoom}-${reverse}`);
       assert.ok(selected.text.length >= 4 && selected.text.length < 240, selected.text);
-      assert.equal(await evaluate(`!document.getElementById('translate-bubble').hidden`), true);
+      assert.equal(await evaluate(`!document.getElementById('translate-chip').hidden`), true);
       const direction = await evaluate(`(() => {const s=getSelection(); const r=document.createRange();
         r.setStart(s.anchorNode,s.anchorOffset);r.setEnd(s.focusNode,s.focusOffset);return r.collapsed;})()`);
       assert.equal(direction, reverse, 'anchor/focus direction');
       cases.push({zoom, reverse, length:selected.text.length});
+    }
+    if (zoom === '100') {
+      // A zoom replaces the text layer and can collapse the browser Range.
+      // The explicit shortcut must still act on the same visible selection
+      // as the translation button. This isolated profile has no API key.
+      await drag(points.slice(0, 3));
+      const source = await evaluate(`getSelection().toString().replace(/\\s/g, '')`);
+      assert.ok(source.length >= 4);
+      await send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel', x: points[0].x, y: points[0].y,
+        deltaY: -100, deltaX: 0, modifiers: 2,
+      });
+      await until(`document.querySelector('.page:nth-child(2)').dataset.renderedZoom === '1.250'`);
+      await until(`!document.getElementById('translate-chip').hidden`);
+      assert.ok(await evaluate(`document.getElementById('translate-bubble').hidden`));
+      for (const type of ['rawKeyDown', 'keyUp']) {
+        await send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', modifiers: 2, windowsVirtualKeyCode: 13 });
+      }
+      await until(`!document.getElementById('translate-bubble').hidden`);
+      assert.equal(await evaluate(`document.getElementById('translate-source').textContent.replace(/\\s/g, '')`), source);
+      assert.ok(await evaluate(`document.getElementById('translate-chip').hidden`));
+      await evaluate(`document.getElementById('btn-bubble-close').click()`);
+      await setZoom(zoom);
     }
     await evaluate(`(() => { const q=document.getElementById('search-input'); q.value='surf'; q.dispatchEvent(new Event('input',{bubbles:true})); })()`);
     await until(`document.querySelector('.hl')`);
@@ -280,6 +305,9 @@ try {
 } finally {
   socket?.close();
   chrome.kill();
+  // Chrome helper processes can retain the pipes after the browser exits.
+  chrome.stdout.destroy();
+  chrome.stderr.destroy();
   server.kill();
   await sleep(500);
   try { await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}

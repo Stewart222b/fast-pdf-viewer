@@ -3,7 +3,6 @@ import json
 import sys
 import tempfile
 import threading
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +37,7 @@ def write_surf_pdf(path: Path) -> None:
 with tempfile.TemporaryDirectory(prefix="fast-pdf-search-bench-") as directory:
     surf = Path(directory) / "surf-720.pdf"
     write_surf_pdf(surf)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), BrowserTestHandler)
+    httpd = app.ViewerHTTPServer(("127.0.0.1", 0), BrowserTestHandler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     server = httpd

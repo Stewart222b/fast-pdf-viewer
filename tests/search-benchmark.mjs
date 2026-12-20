@@ -16,6 +16,7 @@ async function runBenchmark() {
   const server = spawn("python3", ["tests/search_benchmark_server.py"], {
     stdio: ["ignore", "pipe", "pipe"],
   });
+  server.stderr.resume();
   const chrome = spawn(CHROME, [
     "--headless=new",
     "--no-first-run",
@@ -130,8 +131,9 @@ async function runBenchmark() {
 
     const capture = async (name) => {
       const shot = await send("Page.captureScreenshot", { format: "png", fromSurface: true });
-      await mkdir("/opt/cursor/artifacts", { recursive: true });
-      const dest = `/opt/cursor/artifacts/${name}.png`;
+      const dir = process.env.ARTIFACT_DIR || path.join(os.tmpdir(), "fast-pdf-search");
+      await mkdir(dir, { recursive: true });
+      const dest = path.join(dir, name + ".png");
       await writeFile(dest, Buffer.from(shot.data, "base64"));
       return dest;
     };
@@ -262,6 +264,8 @@ async function runBenchmark() {
   } finally {
     socket?.close();
     chrome.kill();
+    chrome.stdout.destroy();
+    chrome.stderr.destroy();
     server.kill();
     await sleep(500);
     await rm(profile, { recursive: true, force: true });

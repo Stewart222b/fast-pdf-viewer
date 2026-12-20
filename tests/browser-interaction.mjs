@@ -10,7 +10,7 @@ const profile = await mkdtemp(path.join(os.tmpdir(), 'fast-pdf-interaction-'));
 const server = spawn(process.env.PYTHON_PATH || 'python3', ['tests/browser_server.py'], { stdio: ['ignore', 'pipe', 'pipe'] });
 const chrome = spawn(process.env.CHROME_PATH || '/usr/local/bin/google-chrome', [
   '--headless=new', '--no-first-run', '--remote-debugging-port=0',
-  `--user-data-dir=${profile}`, '--window-size=1280,900', 'about:blank',
+  `--user-data-dir=${profile}`, '--window-size=1200,900', 'about:blank',
 ], { stdio: ['ignore', 'pipe', 'pipe'] });
 let socket;
 try {
@@ -66,6 +66,8 @@ try {
 
   await send('Runtime.enable');
   await send('Page.enable');
+  await send('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await send('Page.bringToFront');
   await fetch(`http://127.0.0.1:${fixtures.port}/api/browser/set-opened`, {
     method: 'POST',
     body: JSON.stringify({ path: fixtures.small }),
@@ -94,6 +96,7 @@ try {
   await sleep(300);
   assert.equal(errors.filter(e => e.includes('convertToViewportRectangle')).length, 0);
 
+  // Compact layout shares the left sidebar. The history test below crosses the dual-rail breakpoint.
   const sidebarToggle = await evaluate(`(() => {
     const btn = document.getElementById('btn-sidebar');
     const before = document.querySelector('.workspace').classList.contains('sidebar-collapsed');
@@ -312,6 +315,94 @@ try {
   })()`);
   assert.ok(Math.abs(afterResize - beforeResize) < 1, 'back restores the same PDF reading point after resizing');
   console.log('history resize', { beforeResize, afterResize });
+
+  // Mixed page geometry, history and search need the browser's actual layout.
+  const resize = (width, height) => send('Emulation.setDeviceMetricsOverride', {
+    width, height, deviceScaleFactor: 1, mobile: width < 500,
+  });
+  const change = (id, value) => evaluate(`(() => {
+    const control = document.getElementById('${id}');
+    control.value = ${JSON.stringify(String(value))};
+    control.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const click = id => evaluate(`document.getElementById('${id}').click()`);
+  const pageReady = n => until(`document.getElementById('page-input')?.value === '${n}' &&
+    document.querySelector('[data-page-number="${n}"]')?.dataset.renderedZoom`);
+  const inView = selector => `(() => {
+    const rect = document.querySelector('${selector}')?.getBoundingClientRect();
+    const wrap = document.getElementById('viewer-wrap').getBoundingClientRect();
+    return rect?.height > 0 && rect.top >= wrap.top && rect.bottom <= wrap.bottom &&
+      rect.left >= wrap.left && rect.right <= wrap.right;
+  })()`;
+  const openMixed = async () => {
+    await send('Page.navigate', { url: 'about:blank' });
+    await until('location.href === "about:blank"');
+    await send('Page.navigate', { url: `http://127.0.0.1:${fixtures.port}/` });
+    await until(`document.getElementById('page-count')?.textContent === '12'`);
+  };
+  await fetch(`http://127.0.0.1:${fixtures.port}/api/browser/set-opened`, {
+    method: 'POST', body: JSON.stringify({ path: fixtures.mixed }),
+  });
+  await resize(1150, 720);
+  await openMixed();
+  await pageReady(1);
+  await change('zoom-select', 'page-width');
+  await change('page-input', 6);
+  await pageReady(6);
+  assert.ok(await evaluate(`Math.abs(document.querySelector('[data-page-number="6"]').offsetWidth -
+    document.getElementById('viewer-wrap').clientWidth + 48) <= 1`), 'fit the wide page');
+  await change('zoom-select', 'page-fit');
+  await change('page-input', 9);
+  await pageReady(9);
+  assert.ok(await evaluate(inView('[data-page-number="9"]')), 'fit the portrait page');
+  await change('zoom-select', '150');
+  await until(`document.querySelector('[data-page-number="9"]').dataset.renderedZoom === '1.500'`);
+  await evaluate(`document.getElementById('viewer-wrap').scrollTop += 100`);
+  const pageOffset = `document.getElementById('viewer-wrap').scrollTop - document.querySelector('[data-page-number="9"]').offsetTop`;
+  const offset = await evaluate(pageOffset);
+  for (const width of [1150, 990]) {
+    await resize(width, 720);
+    await openMixed();
+    await until(`document.getElementById('reading-notice')?.hidden === false`);
+    await pageReady(9);
+    // Let size prefetch and the delayed autosave finish before reopening again.
+    await sleep(550);
+    assert.ok(Math.abs(await evaluate(pageOffset) - offset) <= 1, 'restore the original paragraph');
+    assert.ok(await evaluate(inView('#reading-notice')), 'restored position controls must stay visible');
+  }
+
+  await click('btn-search-toggle');
+  await evaluate(`const searchField = document.getElementById('search-input');
+    searchField.value = 'Marker'; searchField.dispatchEvent(new Event('input', { bubbles: true }))`);
+  await until(`document.getElementById('search-count').textContent === '1 / 12' && ${inView('.hl.current')}`);
+  assert.ok(await evaluate(`document.getElementById('reading-notice').hidden`), 'hide the notice on leaving the restored page');
+  // No delay between the zoom and the request for a bottom-of-page hit.
+  await click('btn-zoom-in');
+  await click('search-next');
+  await pageReady(2);
+  await until(inView('.hl.current'));
+  await click('search-next');
+  await pageReady(3);
+  await click('btn-back');
+  await pageReady(2);
+  await until(`document.getElementById('search-count').textContent === '2 / 12' && ${inView('.hl.current')}`);
+  assert.equal(await evaluate(`document.querySelectorAll('.search-hit[tabindex="0"]').length`), 1);
+
+  await resize(390, 760);
+  await evaluate(`document.querySelectorAll('.search-hit')[4].focus()`);
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+  }
+  await pageReady(5);
+  await until(`!document.getElementById('search-strip').hidden && ${inView('.hl.current')}`);
+  assert.equal(await evaluate(`document.getElementById('strip-count').textContent`), '5 / 12');
+  await click('strip-next');
+  await pageReady(6);
+  await until(inView('.hl.current'));
+  await click('strip-results');
+  await until(`document.querySelector('.search-hit.active')?.tabIndex === 0`);
+  assert.equal(await evaluate(`document.querySelectorAll('.search-hit[tabindex="0"]').length`), 1);
+  console.log('Mixed pages, repeated restore, zoom search, keyboard and narrow search passed');
 
   console.log(JSON.stringify({ linkLayerPe, textLayerPe, outlineCount, selection, errors }, null, 2));
   assert.deepEqual(errors, []);

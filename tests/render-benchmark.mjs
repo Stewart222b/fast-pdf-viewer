@@ -1,8 +1,9 @@
 /**
  * Phase 1 render benchmark — headless Chromium + CDP.
- * Run: node tests/render-benchmark.mjs
+ * Run: node tests/render-benchmark.mjs [--reading | --stress]
  * Output: JSON to stdout; RESULT_PATH env for file.
  */
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -13,9 +14,13 @@ const CHROME = process.env.CHROME_PATH || "/usr/local/bin/google-chrome";
 
 async function runBenchmark() {
   const profile = await mkdtemp(path.join(os.tmpdir(), "fast-pdf-render-bench-"));
-  const server = spawn("python3", ["tests/benchmark_server.py"], {
+  const stress = process.argv.includes("--stress");
+  const serverArgs = ["tests/benchmark_server.py"];
+  if (stress) serverArgs.push("--stress");
+  const server = spawn("python3", serverArgs, {
     stdio: ["ignore", "pipe", "pipe"],
   });
+  server.stderr.resume();
   const chrome = spawn(CHROME, [
     "--headless=new",
     "--no-first-run",
@@ -104,7 +109,17 @@ async function runBenchmark() {
     await send("Page.enable");
     await send("Performance.enable");
     await send("Page.addScriptToEvaluateOnNewDocument", {
-      source: "globalThis.__PDF_BENCH__ = true;",
+      source: `
+        globalThis.__PDF_BENCH__ = true;
+        globalThis.__timings = {};
+        const observer = new MutationObserver(() => {
+          if (!document.querySelector(".page[data-rendered-zoom]")) return;
+          observer.disconnect();
+          __timings.firstPageMs = performance.now();
+          __pdfViewer.indexPromise.then(() => { __timings.indexedMs = performance.now(); });
+        });
+        observer.observe(document, { subtree:true, attributes:true, attributeFilter:["data-rendered-zoom"] });
+      `,
     });
 
     const domStats = () => evaluate(`(() => {
@@ -112,15 +127,16 @@ async function runBenchmark() {
       const pages = [...document.querySelectorAll('.page')];
       const rendered = pages.filter(p => p.dataset.renderedZoom);
       const canvases = pages.map(p => p.querySelector('canvas'));
-      const activeCanvas = canvases.filter(c => c.width > 0 && c.height > 0);
+      const activeCanvas = canvases.filter(c => c?.width > 0 && c.height > 0);
       const textSpans = pages.reduce((n, p) => n + p.querySelectorAll('.textLayer span').length, 0);
       const heap = performance.memory?.usedJSHeapSize ?? null;
       return {
         pageCount: pages.length,
         renderedDom: rendered.length,
+        canvasElements: canvases.filter(Boolean).length,
         canvasWithPixels: activeCanvas.length,
         textLayerSpans: textSpans,
-        textContentsCache: v?.textContents?.size ?? null,
+        textMappingsCache: v?.textMappings?.size ?? null,
         renderedPagesCache: v?.renderedPages?.size ?? null,
         renderJobs: v?.renderJobs?.size ?? null,
         activeRenderTasks: v?.tasks?.size ?? null,
@@ -192,7 +208,81 @@ async function runBenchmark() {
       return { firstPaintMs };
     };
 
-    for (const key of ["p100", "p500", "p1200"]) {
+    // Measure actual reader operations in one task per sample, without CDP round trips.
+    const reading = async (key) => {
+      await openFixture(key);
+      await until("globalThis.__pdfViewer.indexedPages === globalThis.__pdfViewer.pageCount");
+      const timing = await evaluate(`(async () => {
+        const v = globalThis.__pdfViewer;
+        const wrap = v.wrapEl;
+        const probe = async (fn, repeats) => {
+          const samples = [];
+          for (let i = 0; i <= 5; i++) {
+            const start = performance.now();
+            for (let j = 0; j < repeats; j++) await fn(j);
+            if (i) samples.push((performance.now() - start) / repeats);
+          }
+          return samples.sort((a, b) => a - b)[2];
+        };
+        const stats = { pages: v.pageCount, dpr: devicePixelRatio, ...globalThis.__timings };
+        await v.renderVisible();
+        if (v.pageCount === 240) {
+          const input = document.getElementById("search-input");
+          const start = performance.now();
+          input.value = "power";
+          input.dispatchEvent(new Event("input", {bubbles:true}));
+          while (!document.querySelector(".hl.current") || !globalThis.__pdfSearchBench?.firstJumpMs) {
+            if (performance.now() - start > 10000) throw Error("Missing search highlights");
+            await new Promise(requestAnimationFrame);
+          }
+          stats.inputToHighlightMs = performance.now() - start;
+          stats.hits = v.hits.length;
+          stats.searchMs = globalThis.__pdfSearchBench.searchDocumentMs;
+          await new Promise(r => setTimeout(r, 400));
+          await v.renderVisible();
+          stats.cachedJumpMs = await probe(j => v.jumpToHit(j + 1, {push:true}), 10);
+          stats.currentBoxes = document.querySelectorAll(".hl.current").length;
+          const next = document.getElementById("search-next");
+          stats.nextMs = await probe(async () => {
+            const previous = v.hitIndex;
+            next.click();
+            for (let i = 0; i < 10 && v.hitIndex === previous; i++) await Promise.resolve();
+            if (v.hitIndex !== previous + 1) throw Error("Next result failed");
+            await Promise.resolve();
+            const rows = document.querySelectorAll(".search-hit");
+            if (!rows[v.hitIndex]?.classList.contains("active")) throw Error("Incorrect active row");
+          }, 5);
+          input.value = "";
+          input.dispatchEvent(new Event("input", {bubbles:true}));
+        }
+        wrap.scrollTop = v.pageEls[v.pageCount - 5].offsetTop + 100;
+        await new Promise(r => setTimeout(r, 300));
+        await v.renderVisible();
+        stats.readingPointMs = await probe(() => v.getReadingPoint(), 100);
+        stats.readingPage = v.getReadingPoint().page;
+        stats.visibleMs = await probe(() => v.renderVisible(), 30);
+        stats.zoomMs = await probe(j => v.bumpZoom(j % 2 ? -1 : 1), 4);
+        stats.afterZoomPage = v.getReadingPoint().page;
+        return stats;
+      })()`);
+      assert.equal(timing.pages, key === "manual" ? 240 : Number(key.slice(1)));
+      assert.ok(timing.firstPageMs > 0 && timing.indexedMs >= timing.firstPageMs);
+      assert.equal(timing.readingPage, timing.pages - 4);
+      assert.equal(timing.afterZoomPage, timing.readingPage);
+      if (key === "manual") {
+        assert.equal(timing.hits, 240 * 48);
+        assert.equal(timing.currentBoxes, 1);
+      }
+      return timing;
+    };
+
+    const measureReading = stress || process.argv.includes("--reading");
+    const readingFixtures = stress ? ["p8000"] : ["manual", "p1200"];
+    for (const key of measureReading ? readingFixtures : ["p100", "p500", "p1200"]) {
+      if (measureReading) {
+        report.fixtures[key] = await reading(key);
+        continue;
+      }
       const entry = { key };
       const { firstPaintMs } = await openFixture(key);
       entry.firstVisiblePageMs = firstPaintMs;
@@ -207,8 +297,8 @@ async function runBenchmark() {
 
       await evaluate(`(() => { const v = globalThis.__pdfViewer; if (v?.bench) Object.keys(v.bench).forEach(k => v.bench[k] = 0); })()`);
       entry.zoomStress = {};
-      for (const z of ["150", "200", "300"]) {
-        await zoomCycle([z, "200", "300", "150"]);
+      for (const z of ["150", "200", "250"]) {
+        await zoomCycle([z, "200", "250", "150"]);
         entry.zoomStress[z] = await domStats();
       }
 
@@ -252,17 +342,20 @@ async function runBenchmark() {
       report.fixtures[key] = entry;
     }
 
+    assert.deepEqual(cdpErrors, []);
     report.cdpErrors = cdpErrors;
     report.config = {
       maxCachedPages: 8,
       rootMargin: "1200px 0px",
       renderVisibleMargin: "800px",
       scrollDebounceMs: 50,
-      zoomDebounceMs: 80,
+      zoomDebounceMs: 180,
     };
   } finally {
     socket?.close();
     chrome.kill();
+    chrome.stdout.destroy();
+    chrome.stderr.destroy();
     server.kill();
     await sleep(500);
     await rm(profile, { recursive: true, force: true });

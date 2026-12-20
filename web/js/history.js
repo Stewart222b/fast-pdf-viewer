@@ -13,6 +13,7 @@ export class ViewHistory {
       scrollTop: state.scrollTop,
       scrollLeft: state.scrollLeft,
       anchor: state.anchor ? { ...state.anchor } : null,
+      ...(state.hitSession ? { hitSession: state.hitSession, hitIndex: state.hitIndex } : {}),
     };
   }
 
@@ -96,6 +97,7 @@ export class ViewHistory {
 }
 
 function same(a, b) {
+  if (a.hitSession && a.hitSession === b.hitSession && a.hitIndex !== b.hitIndex) return false;
   const aa = a.anchor;
   const ba = b.anchor;
   if (

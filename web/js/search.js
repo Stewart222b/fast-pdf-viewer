@@ -1,25 +1,42 @@
 // Keep normalized search positions mapped to the original concatenated PDF text.
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+// These common PDF runs have one UTF-16 unit per source grapheme. NFKC
+// can expand a ligature, but cannot join adjacent characters in this set.
+const SIMPLE_RUN = /^[\x20-\x7e\u00c0-\u00ff\u2010-\u2015\u2018-\u201f\u3001\u3002\u3041-\u3096\u30a1-\u30fa\u4e00-\u9fff\ufb00-\ufb06\uff01-\uff5e]*$/u;
+
 export function buildTextIndex(textContent) {
   let text = "", raw = 0, previous = null;
-  /** normToRaw[i] = raw UTF-16 start; normToRawEnd[i] = raw UTF-16 end for normalized char i */
-  const normToRaw = [];
-  const normToRawEnd = [];
-  const dehyphenatedPositions = new Set();
+  // Between edits the normalized and source offsets advance in lockstep.
+  // Store only edits (including zero-width insertions/deletions) and graphemes
+  // spanning multiple UTF-16 units, so partial matches select the whole glyph.
+  const edits = [];
+  const dehyphenatedPositions = [];
+  let endsInSpace = false;
   const appendNormalized = (value, rawStart, rawEnd) => {
-    if (!value) return;
-    if (value === " " && text.endsWith(" ")) return;
-    for (let i = 0; i < value.length; i += 1) {
-      normToRaw.push(rawStart);
-      normToRawEnd.push(rawEnd);
+    if (value === " " && endsInSpace) {
+      if (rawStart === rawEnd) return;
+      value = "";
     }
-    text += value;
+    if (value.length !== 1 || rawEnd - rawStart !== 1) {
+      edits.push({ start: text.length, end: text.length + value.length, rawStart, rawEnd });
+    }
+    if (value) {
+      text += value;
+      endsInSpace = value.endsWith(" ");
+    }
   };
   for (const item of textContent.items) {
-    if (typeof item.str !== "string") continue;
-    if (previous && item.str) {
-      const cjkBoundary = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(previous.str) &&
+    const str = item.str;
+    if (typeof str !== "string") continue;
+    if (!str) {
+      // PDF.js can attach the line break to an empty item.
+      if (item.hasEOL && previous) previous = { ...previous, hasEOL: true };
+      continue;
+    }
+    if (previous) {
+      const cjkBoundary = previous.hasEOL && previous.str.charCodeAt(previous.str.length - 1) > 127 &&
+        /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(previous.str) &&
         /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(item.str);
       const a = previous.transform, b = item.transform;
       const height = Math.abs(previous.height || a?.[3] || 10);
@@ -27,54 +44,58 @@ export function buildTextIndex(textContent) {
         previous.dir !== "rtl" && item.dir !== "rtl";
       const gap = horizontal && Math.abs(a[5] - b[5]) < height * 0.5 &&
         b[4] - (a[4] + previous.width) > height * 0.2;
-      const discretionaryBreak = /\u00AD$/u.test(previous.str);
-      const continuation = item.str.replace(/^\u00AD+/u, "");
-      const lineEndHyphen = previous.hasEOL && /\p{L}[-\u2010\u2011]$/u.test(previous.str) &&
-        /^\p{L}/u.test(continuation);
-      const dehyphenatableBreak = lineEndHyphen && /^\p{Ll}/u.test(continuation);
+      const discretionaryBreak = previous.str.endsWith("\u00AD");
+      const lineEndHyphen = previous.hasEOL && /[-\u2010\u2011]$/u.test(previous.str) &&
+        /\p{L}[-\u2010\u2011]$/u.test(previous.str) && /^\u00AD*\p{L}/u.test(item.str);
       if (lineEndHyphen) {
         // Keep the source hyphen in the primary index. A separate, optional
         // index supports the common discretionary break without losing true
         // compounds such as "well-known".
         const hyphenIndex = text.length - 1;
-        if (dehyphenatableBreak && /[-\u2010\u2011]$/u.test(text)) {
-          dehyphenatedPositions.add(hyphenIndex);
+        if (/^\u00AD*\p{Ll}/u.test(item.str) && /[-\u2010\u2011]$/u.test(text)) {
+          dehyphenatedPositions.push(hyphenIndex);
         }
       } else if ((!cjkBoundary && previous.hasEOL && !discretionaryBreak) || gap) {
         appendNormalized(" ", raw, raw);
       }
     }
-    for (const { segment, index } of GRAPHEME_SEGMENTER.segment(item.str)) {
-      const normalized = segment.replace(/\u00AD/gu, "").normalize("NFKC").replace(/\s+/gu, " ");
-      appendNormalized(normalized, raw + index, raw + index + segment.length);
+    const basic = !/[^\x20-\x7e\u4e00-\u9fff]/u.test(str);
+    if (basic || SIMPLE_RUN.test(str)) {
+      const value = basic ? str : str.normalize("NFKC");
+      const expanded = value.length !== str.length;
+      if (expanded || value.includes("  ") || (endsInSpace && value.startsWith(" "))) {
+        for (let i = 0; i < str.length; i++) {
+          const unit = expanded ? str[i].normalize("NFKC") : value[i];
+          appendNormalized(unit, raw + i, raw + i + 1);
+        }
+      } else {
+        text += value;
+        endsInSpace = value.endsWith(" ");
+      }
+    } else {
+      // Keep full grapheme boundaries for combining marks, emoji, etc.
+      for (const { segment, index } of GRAPHEME_SEGMENTER.segment(str)) {
+        const normalized = segment.replace(/\u00AD/gu, "").normalize("NFKC").replace(/\s+/gu, " ");
+        appendNormalized(normalized, raw + index, raw + index + segment.length);
+      }
     }
-    raw += item.str.length;
-    // Empty EOL items must carry their line break to the next text item.
-    if (item.str) previous = item;
-    else if (item.hasEOL && previous) previous = { ...previous, hasEOL: true };
+    raw += str.length;
+    previous = item;
   }
 
-  // Most pages have no discretionary line-end hyphens. Only those pages pay
-  // for an alternate text and mapping so search can try both spellings.
+  // Map the alternate spelling back to the primary index before applying edits.
   let alternateIndex;
-  if (dehyphenatedPositions.size) {
-    let alternateText = "";
-    const alternateNormToRaw = [];
-    const alternateNormToRawEnd = [];
-    for (let i = 0; i < text.length; i += 1) {
-      if (dehyphenatedPositions.has(i)) continue;
-      alternateText += text[i];
-      alternateNormToRaw.push(normToRaw[i]);
-      alternateNormToRawEnd.push(normToRawEnd[i]);
+  if (dehyphenatedPositions.length) {
+    let alternateText = "", from = 0;
+    const removed = [];
+    for (const position of dehyphenatedPositions) {
+      alternateText += text.slice(from, position);
+      removed.push({ start: alternateText.length });
+      from = position + 1;
     }
-    alternateIndex = {
-      text: alternateText,
-      normToRaw: alternateNormToRaw,
-      normToRawEnd: alternateNormToRawEnd,
-      rawLength: raw,
-    };
+    alternateIndex = { text: alternateText + text.slice(from), edits, removed };
   }
-  return { text, normToRaw, normToRawEnd, rawLength: raw, alternateIndex };
+  return { text, edits, rawLength: raw, alternateIndex };
 }
 
 function queryPattern(query, { matchCase = false, wholeWord = false } = {}) {
@@ -90,13 +111,30 @@ function queryPattern(query, { matchCase = false, wholeWord = false } = {}) {
   return new RegExp(`${leftBoundary}${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${rightBoundary}`, flags);
 }
 
+function countThrough(edits, position) {
+  let lo = 0, hi = edits.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (edits[mid].start <= position) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function rawOffset({ edits, removed }, position, end) {
+  if (removed) position += countThrough(removed, position);
+  const count = edits && countThrough(edits, position);
+  if (count) {
+    const edit = edits[count - 1];
+    if (position < edit.end) return end ? edit.rawEnd : edit.rawStart;
+    position += edit.rawEnd - edit.end;
+  }
+  return end ? position + 1 : position;
+}
+
 function rawRange(page, start, end) {
-  const { normToRaw, normToRawEnd, rawLength, text } = page;
-  if (!normToRaw?.length || !text?.length) return { offset: start, length: end - start };
-  const offset = normToRaw[start] ?? 0;
-  const rawEnd = end <= 0 ? offset
-    : end < text.length ? (normToRawEnd[end - 1] ?? rawLength)
-      : (normToRawEnd.at(-1) ?? rawLength);
+  const offset = rawOffset(page, start, false);
+  const rawEnd = rawOffset(page, end - 1, true);
   return { offset, length: Math.max(0, rawEnd - offset) };
 }
 
@@ -106,15 +144,21 @@ export function searchDocument(pageTexts, query, options = {}) {
   const hits = [];
   for (const page of pageTexts) {
     if (!page) continue;
-    const pageHits = [];
-    const seenRanges = new Set();
-    for (const [variant, index] of [page, page.alternateIndex].filter(Boolean).entries()) {
+    // Primary matches are already ordered. Only alternate spellings need
+    // per-page deduplication and merging.
+    const alternate = page.alternateIndex;
+    const pageHits = alternate ? [] : hits;
+    const seenRanges = alternate ? new Set() : null;
+    for (const index of alternate ? [page, alternate] : [page]) {
       for (const match of index.text.matchAll(pattern)) {
         const start = match.index;
         const end = start + match[0].length;
         const range = rawRange(index, start, end);
-        const key = `${range.offset}:${range.length}`;
-        if (variant && seenRanges.has(key)) continue;
+        if (seenRanges) {
+          const key = `${range.offset}:${range.length}`;
+          if (index === alternate && seenRanges.has(key)) continue;
+          seenRanges.add(key);
+        }
         const snippetStart = Math.max(0, start - 28);
         const snippetEnd = Math.min(index.text.length, end + 42);
         pageHits.push({
@@ -122,10 +166,12 @@ export function searchDocument(pageTexts, query, options = {}) {
           ...range,
           snippet: `${snippetStart > 0 ? "…" : ""}${index.text.slice(snippetStart, snippetEnd)}${snippetEnd < index.text.length ? "…" : ""}`,
         });
-        seenRanges.add(key);
       }
     }
-    hits.push(...pageHits.sort((a, b) => a.offset - b.offset));
+    if (alternate) {
+      pageHits.sort((a, b) => a.offset - b.offset);
+      for (const hit of pageHits) hits.push(hit);
+    }
   }
   return hits;
 }
@@ -159,15 +205,23 @@ export function buildTextMapping(textDivs, textContentItemsStr) {
 
 export function matchRects(mapping, layer, offset, length) {
   if (!mapping || length <= 0) return [];
-  const entries = mapping.entries.filter(e => e.end > offset && e.start < offset + length && e.div?.isConnected);
-  if (!entries.length) return [];
+  const { entries } = mapping;
+  let lo = 0, hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entries[mid].end <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo === entries.length) return [];
   const origin = layer.getBoundingClientRect();
   const sx = layer.clientWidth ? origin.width / layer.clientWidth : 1;
   const sy = layer.clientHeight ? origin.height / layer.clientHeight : 1;
   const rects = [];
   // Measure the participating text nodes separately so PDF.js's movable
   // endOfContent sentinel (or marked-content wrappers) cannot add a page box.
-  for (const entry of entries) {
+  for (let i = lo; i < entries.length && entries[i].start < offset + length; i++) {
+    const entry = entries[i];
+    if (!entry.div?.isConnected) continue;
     const node = entry.div?.firstChild;
     if (!node) continue;
     const range = layer.ownerDocument.createRange();

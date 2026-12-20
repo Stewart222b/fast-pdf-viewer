@@ -132,6 +132,7 @@ async function setup({ platform = 'Linux x86_64', startup = null,
   get('sidebar').appendChild(sidebarInner);
   sidebarInner.appendChild(get('outline-pane'));
   sidebarInner.appendChild(get('search-pane'));
+  get('search-pane').appendChild(get('search-list'));
   sidebarInner.appendChild(get('ask-pane'));
   for (const [id, tag] of [['ask-input', 'TEXTAREA'], ['ask-submit', 'BUTTON']]) {
     get(id).tagName = tag;
@@ -150,6 +151,7 @@ async function setup({ platform = 'Linux x86_64', startup = null,
     constructor(options = {}) {
       viewer = this; this.generation = 0; this.pageTexts = []; this.hitIndex = -1; this.shown = []; this.query = '';
       this.onIndex = options.onIndex;
+      this.onRestoreHit = options.onRestoreHit;
       this.onState = options.onState;
       this.onPassword = options.onPassword;
       this.openedSources = [];
@@ -189,9 +191,10 @@ async function setup({ platform = 'Linux x86_64', startup = null,
     async goToDest() {}
     setZoom(mode, options) { (this.zoomCalls ||= []).push({ mode, options }); }
     bumpZoom() { return '150'; }
-    clearHits() { this.shown.push(''); this.hitIndex = -1; this.query = ''; }
+    clearHits() { this.shown.push(''); this.hitIndex = -1; this.query = ''; this.hits = []; }
     async showHits(hits, query, index = 0, options) {
       this.shown.push(query); this.shownOptions.push(options);
+      this.hits = hits;
       (this.shownHits ||= []).push(hits);
       this.hitIndex = hits.length ? index : -1; this.query = query;
     }
@@ -286,10 +289,10 @@ async function setup({ platform = 'Linux x86_64', startup = null,
       wireModelPicker: () => ({ refresh() {}, hideMenu() {}, invalidatePending() {}, showPrompt() {} }),
     },
   };
-  const main = new vm.SourceTextModule((await readFile(new URL('../web/js/main.js', import.meta.url), 'utf8')) + '\nexport { runAsk, askMemory, askThread, saveCurrentPdf, retryAskTurn, copyAskAnswer };', { context });
+  const main = new vm.SourceTextModule((await readFile(new URL('../web/js/main.js', import.meta.url), 'utf8')) + '\nexport { runAsk, askMemory, askThread, saveCurrentPdf, retryAskTurn, copyAskAnswer, jumpToAskCitation };', { context });
   await main.link(async spec => {
     if (
-      spec === './search.js' ||
+      spec === './search.js' || spec === './search-panel.js' ||
       spec === './outline-active.js' ||
       spec === './translate-bubble-placement.js' ||
       spec === './selection-anchor.js' ||
@@ -795,6 +798,10 @@ test('clearing a selection hides its translate chip while keeping a pinned bubbl
   chip.hidden = false;
 
   const textLayer = { closest(selector) { return selector === '.textLayer' ? this : null; } };
+  app.dispatchDocument('pointerdown', { button: 0, target: textLayer });
+  assert.equal(chip.hidden, true, 'the previous chip must not intercept the new drag');
+  assert.equal(bubble.hidden, false);
+  chip.hidden = false;
   app.setSelection({ rangeCount: 0 });
   app.dispatchDocument('mouseup', { target: textLayer });
   assert.equal(chip.hidden, true);
@@ -1401,7 +1408,7 @@ test('search options rerun the current query and survive indexing refreshes', as
   assert.equal(app.get('search-match-case').attrs['aria-pressed'], 'true');
   assert.equal(app.viewer.shownHits.at(-1).length, 1);
   assert.equal(app.viewer.shownHits.at(-1)[0].offset, 0);
-  const snippet = app.get('search-list').children[0].innerHTML;
+  const snippet = app.get('search-list').children[0].querySelector('.snippet').innerHTML;
   assert.ok(snippet.includes('<mark>arc</mark> Arc search architecture'));
 
   app.viewer.pageTexts.push({ pageNumber: 2, text: 'Arc arc search' });
@@ -2586,4 +2593,392 @@ test('remote PDF keeps downloading even when a save picker is available', async 
   await app.savePdf();
   assert.equal(picks, 0);
   assert.equal(app.downloads.length, 1);
+});
+
+test('search next retains the visible rows and indexing only scans newly available pages', async () => {
+  const app = await setup();
+  let reads = 0;
+  app.viewer.pageTexts = [{pageNumber: 1, get text() { reads++; return 'needle needle'; }}];
+  app.viewer.jumpToHit = async index => { app.viewer.hitIndex = index; };
+  app.input('needle');
+  await app.runTimer();
+  const list = app.get('search-list');
+  const first = list.children[0], second = list.children[1];
+  const before = reads;
+  await app.get('search-next').listeners.click();
+  assert.ok(first === list.children[0] && second === list.children[1]);
+  assert.equal(second.className, 'search-hit active');
+  assert.equal(first.className, 'search-hit');
+  app.viewer.pageTexts.push({pageNumber: 2, text: 'needle'});
+  app.viewer.onIndex();
+  await app.runTimer();
+  assert.equal(reads, before);
+  assert.equal(app.viewer.shownOptions.at(-1).appendOnly, true);
+  assert.equal(app.get('search-count').textContent, '2 / 3');
+});
+
+test('scrolling within a chapter does not rewrite every outline row', async () => {
+  const app = await setup();
+  app.viewer.currentPage = 50;
+  app.viewer.outlinePromise = Promise.resolve(Array.from({length: 100}, (_, i) => ({
+    title: 'Chapter ' + i, dest: [i, 'XYZ', null, 700],
+  })));
+  app.fileInput.files = [{ name: 'manual.pdf', arrayBuffer: async () => new ArrayBuffer(0) }];
+  await app.fileInput.listeners.change();
+  const rows = app.get('outline-pane').querySelectorAll('.outline-node');
+  assert.equal(rows.length, 100);
+  let writes = 0;
+  for (const row of rows) {
+    const set = row.setAttribute.bind(row);
+    row.setAttribute = (...args) => { writes++; set(...args); };
+  }
+  app.viewer.onState({page: 50, zoom: 100});
+  assert.equal(writes, 0);
+  app.viewer.currentPage = 51;
+  app.viewer.onState({page: 51, zoom: 100});
+  assert.equal(writes, 2);
+  assert.equal(rows[49].attrs['aria-selected'], 'false');
+  assert.equal(rows[50].attrs['aria-selected'], 'true');
+});
+
+test('page navigation does not reload an unchanged toolbar SVG', async () => {
+  const app = await setup();
+  app.fileInput.files = [{ name: 'manual.pdf', arrayBuffer: async () => new ArrayBuffer(0) }];
+  await app.fileInput.listeners.change();
+  const icon = app.get('pdf-save-icon');
+  assert.equal(icon.getAttribute('href'), '#i-save');
+  const set = icon.setAttribute.bind(icon);
+  let writes = 0;
+  icon.setAttribute = (...args) => { writes++; set(...args); };
+  app.viewer.onState({ page: 2, zoom: 100 });
+  assert.equal(writes, 0);
+  assert.equal(app.get('page-input').value, '2');
+});
+
+test('page-only and quoted Ask citations leave the search cursor and indexing independent', async () => {
+  for (const innerWidth of [1110, 1440]) {
+    for (const kind of ['page', 'quote']) {
+      const app = await setup({innerWidth});
+      const v = app.viewer;
+      v.pageTexts = [1, 2, 3].map(pageNumber => ({pageNumber, text: 'manual'}));
+      v.goToPage = page => { v.currentPage = page; };
+      v.jumpToHit = async index => {
+        if (v.hits[index]) { v.hitIndex = index; v.currentPage = v.hits[index].pageNumber; }
+      };
+      app.input('manual'); await app.runTimer();
+      await app.get('search-next').listeners.click();
+      assert.equal(v.currentPage, 2);
+      app.click(innerWidth < 1280 ? 'sidebar-tab-ask' : 'btn-ask-toggle');
+      await app.ask.jumpToAskCitation(0, [{kind, pageNumber:4, length:4, offset:0, quote:'note'}]);
+      const citations = v.hits;
+      v.pageTexts.push({pageNumber:5, text:'manual'});
+      v.onIndex(); await app.runTimer();
+      assert.equal(v.hits, citations, 'indexing should not repaint over a citation');
+      app.click('btn-search-toggle');
+      assert.equal(v.query, 'manual');
+      assert.equal(v.hitIndex, 1);
+      assert.equal(v.hits.length, 4);
+      assert.equal(app.get('search-count').textContent, '2 / 4');
+      assert.equal(v.shownOptions.at(-1).jump, false);
+      await app.get('search-next').listeners.click();
+      assert.equal(v.currentPage, 3);
+    }
+  }
+});
+
+test('a late first result jumps once only when the reader has stayed put', async () => {
+  for (const moved of [true,false]) {
+    const app = await setup();
+    const v = app.viewer;
+    v.pageCount = 3; v.indexedPages = 1;
+    v.pageTexts = [{pageNumber:1, text:'start'}];
+    app.input('late'); await app.runTimer();
+    if (moved) app.get('viewer-wrap').scrollTop = 200;
+    v.pageTexts.push({pageNumber:2, text:'late'});
+    v.indexedPages++;
+    v.onIndex(); await app.runTimer();
+    assert.equal(v.shownOptions.at(-1).jump, !moved);
+    assert.equal(v.hitIndex, moved ? -1 : 0);
+    v.pageTexts.push({pageNumber:3, text:'late'});
+    v.indexedPages++;
+    v.onIndex(); await app.runTimer();
+    assert.equal(v.shownOptions.at(-1).jump, false);
+    assert.equal(app.get('search-first-match').hidden, !moved);
+    if (moved) {
+      v.jumpToHit = async index => { v.hitIndex = index; };
+      await app.get('search-first-match').listeners.click();
+      assert.equal(v.hitIndex, 0);
+      assert.equal(app.get('search-first-match').hidden, true);
+      assert.equal(app.get('search-count').textContent, '1 / 2');
+    }
+  }
+});
+
+test('only completed, successful indexing can report a missing text layer', async () => {
+  const app = await setup();
+  const list = app.get('search-list'), v = app.viewer;
+  v.pageCount = 2; v.indexedPages = 1;
+  v.pageTexts = [{pageNumber:1, text:'  '}];
+  app.input('never'); await app.runTimer();
+  assert.doesNotMatch(list.innerHTML, /文字识别/);
+  v.indexedPages++;
+  v.pageTexts.push({pageNumber:2, text:''});
+  v.onIndex(); await app.runTimer();
+  assert.match(list.innerHTML, /文字识别/);
+  v.indexError = new Error('partial');
+  v.onIndex(); await app.runTimer();
+  assert.doesNotMatch(list.innerHTML, /文字识别/);
+  v.indexError = null;
+  v.pageTexts[1].text = 'actual text';
+  app.input('missing'); await app.runTimer();
+  assert.match(list.innerHTML, /没有找到匹配/);
+});
+
+test('result groups start at the adjacent boundary with one keyboard entry per group', async () => {
+  const app = await setup({innerWidth:1440});
+  const list = app.get('search-list'), v = app.viewer;
+  v.pageTexts = [{pageNumber: 1, text:'value '.repeat(425)}];
+  v.jumpToHit = async index => { v.hitIndex = index; };
+  app.input('value'); await app.runTimer();
+  const entries = () => list.querySelectorAll('.search-hit').filter(b => b.tabIndex === 0);
+  assert.equal(entries().length, 1);
+  assert.equal(entries()[0], list.children[0]);
+  list.scrollTop = 9000;
+  list.children.at(-1).listeners.click();
+  assert.equal(list.scrollTop, 0);
+  assert.match(entries()[0].querySelector('.meta').textContent, /201\/425/);
+  list.children.at(-1).listeners.click();
+  assert.match(entries()[0].querySelector('.meta').textContent, /401\/425/);
+  list.children[0].listeners.click();
+  assert.match(entries()[0].querySelector('.meta').textContent, /400\/425/);
+  const row = entries()[0];
+  row.closest = () => row;
+  await list.listeners.keydown({key:'Enter', target:row, preventDefault(){}});
+  assert.equal(v.hitIndex,399);
+  await list.listeners.keydown({key:'Home', target:row, preventDefault(){}});
+  assert.equal(v.hitIndex,0);
+  await list.listeners.keydown({key:'End', target:entries()[0], preventDefault(){}});
+  assert.equal(v.hitIndex,424);
+  assert.equal(entries().length,1);
+});
+
+test('right rail owns PageDown and handled arrow events never scroll the reader', async () => {
+  const app = await setup({ innerWidth:1440 });
+  app.viewer.pdf = {};
+  const wrap = app.get('viewer-wrap');
+  wrap.scrollTop = 130; wrap.clientHeight = 600;
+  app.dispatch('keydown',{ key:'PageDown', target:{closest: s => s.includes('#rail') ? {} : null}, preventDefault(){} });
+  app.dispatch('keydown',{ key:'ArrowDown', defaultPrevented:true, target:{}, preventDefault(){} });
+  assert.equal(wrap.scrollTop,130);
+});
+
+test('choosing an overlay result exposes the page and keeps compact search navigation', async () => {
+  const app = await setup({innerWidth:390});
+  app.viewer.pageTexts = [{pageNumber:1,text:'A A A'}];
+  app.viewer.jumpToHit = async index => { app.viewer.hitIndex = index; };
+  app.input('A'); await app.runTimer();
+  assert.equal(app.get('sidebar').inert,false);
+  await app.get('search-list').children[1].listeners.click();
+  assert.equal(app.get('sidebar').inert,true);
+  assert.equal(app.get('search-strip').hidden,false);
+  await app.get('strip-next').listeners.click();
+  assert.equal(app.get('strip-count').textContent,'3 / 3');
+  app.click('strip-results');
+  assert.equal(app.get('search-strip').hidden,true);
+  assert.equal(app.get('search-input').value,'A');
+  assert.equal(app.get('sidebar').inert,false);
+  const rows = app.get('search-list').querySelectorAll('.search-hit');
+  assert.deepEqual(rows.map(row => row.tabIndex), [-1, -1, 0]);
+});
+
+test('selection edits, zoom and document changes keep the translation button and shortcut in sync', async () => {
+  const sent = [];
+  const app = await setup({
+    loadSettings: () => ({apiKey:'test-only', autoTranslateOnSelect:false}),
+    async translateText(text) { sent.push(text); return '测试'; },
+  });
+  const layer = { closest: s => s === '.textLayer' ? layer : null };
+  const node = { parentElement:layer };
+  const rect = { left:10,top:10,right:30,bottom:20,width:20,height:10 };
+  const range = {
+    commonAncestorContainer:{ nodeType:1 }, startContainer:node, endContainer:node,
+    cloneRange() { return { collapse(){}, getClientRects:()=>[rect], getBoundingClientRect:()=>rect }; },
+    getClientRects:()=>[rect], getBoundingClientRect:()=>rect,
+  };
+  const prepare = text => {
+    app.setSelection({rangeCount:1,toString:()=>text,getRangeAt:()=>range});
+    app.dispatchDocument('mouseup',{target:layer});
+    assert.equal(app.get('translate-chip').hidden,false);
+    app.viewer.zoomRevision = (app.viewer.zoomRevision || 0) + 1;
+    app.setSelection({rangeCount:0, toString: () => ''});
+    app.dispatchDocument('selectionchange',{});
+  };
+  const shortcut = () => app.dispatch('keydown',{target:{},key:'Enter',ctrlKey:true,preventDefault(){}});
+  prepare('clock');
+  shortcut();
+  assert.deepEqual(sent,['clock']);
+  assert.equal(app.get('translate-chip').hidden,true);
+  prepare('clock');
+  app.click('translate-chip');
+  assert.deepEqual(sent,['clock','clock']);
+  prepare('obsolete');
+  app.viewer.generation++;
+  shortcut();
+  app.click('translate-chip');
+  assert.deepEqual(sent,['clock','clock']);
+
+  const live = text => app.setSelection({rangeCount:1, toString:()=>text, getRangeAt:()=>range});
+  live('clock');
+  app.dispatchDocument('mouseup',{target:layer});
+  live('clock speed');
+  app.dispatchDocument('selectionchange',{});
+  assert.equal(sent.length,2, 'extending a selection alone must not send anything');
+  app.click('translate-chip');
+  assert.equal(sent[2], 'clock speed');
+  live('deselect');
+  app.dispatchDocument('mouseup',{target:layer});
+  app.setSelection({rangeCount:0, toString:()=>''});
+  app.dispatchDocument('selectionchange',{});
+  assert.equal(app.get('translate-chip').hidden,true);
+  shortcut();
+  assert.equal(sent.length,3);
+});
+
+test('leaving search during debounce never reopens it or replaces an Ask citation', async () => {
+  const app = await setup({ innerWidth: 1440 });
+  const v = app.viewer;
+  v.pageTexts = [{ pageNumber: 1, text: 'manual' }];
+  app.click('btn-search-toggle');
+  app.input('manual');
+  app.click('btn-ask-toggle');
+  await app.ask.jumpToAskCitation(0, [{ kind: 'quote', pageNumber: 4, length: 4, offset: 0, quote: 'note' }]);
+  await app.runTimer();
+  assert.equal(v.query, 'note');
+  assert.equal(app.get('btn-ask-toggle').attrs['aria-expanded'], 'true');
+  app.click('btn-search-toggle');
+  assert.equal(v.query, 'manual');
+  assert.equal(v.hitIndex, -1);
+  assert.equal(app.get('search-first-match').hidden, false);
+});
+
+test('returning to Search before indexing finishes does not opt back into an automatic jump', async () => {
+  const app = await setup({ innerWidth: 1110 });
+  const v = app.viewer;
+  v.pageCount = 3;
+  v.indexedPages = 1;
+  v.pageTexts = [{ pageNumber: 1, text: 'start' }];
+  app.input('late'); await app.runTimer();
+  app.click('sidebar-tab-ask');
+  app.click('sidebar-tab-search');
+  v.pageTexts.push({ pageNumber: 2, text: 'late' });
+  v.indexedPages++;
+  v.onIndex(); await app.runTimer();
+  assert.equal(v.hitIndex, -1);
+  assert.equal(v.shownOptions.at(-1).jump, false);
+  assert.equal(app.get('search-first-match').hidden, false);
+});
+
+test('rapid clicks on the same pending result cannot settle an older request first', async () => {
+  const app = await setup({ innerWidth: 390 });
+  const v = app.viewer;
+  v.pageCount = 3;
+  v.indexedPages = 1;
+  v.pageTexts = [{ pageNumber: 1, text: 'A A A' }];
+  app.input('A'); await app.runTimer();
+  const old = deferred(), latest = deferred();
+  const requests = [old, latest];
+  v.jumpToHit = () => requests.shift().promise;
+  const select = app.get('search-list').children[0].listeners.click;
+  const a = select(), b = select();
+  old.resolve(false);
+  await a;
+  assert.equal(app.get('search-strip').hidden, true);
+  latest.resolve(true);
+  await b;
+  assert.equal(app.get('search-strip').hidden, false);
+  assert.equal(app.get('strip-count').textContent, '1 / 3');
+});
+
+test('Next follows the viewer cursor after a direct jump within the same search', async () => {
+  const app = await setup();
+  const v = app.viewer;
+  v.pageTexts = [{pageNumber: 1, text: 'needle '.repeat(12)}];
+  v.jumpToHit = async index => { v.hitIndex = index; };
+  app.input('needle');
+  await app.runTimer();
+  await v.jumpToHit(7);
+  await app.get('search-next').listeners.click();
+  assert.equal(v.hitIndex, 8);
+  assert.equal(app.get('search-count').textContent, '9 / 12');
+});
+
+test('incremental indexing keeps focused result and group controls in the DOM', async () => {
+  const app = await setup();
+  const list = app.get('search-list'), v = app.viewer;
+  v.pageTexts = [{pageNumber: 1, text: 'needle '.repeat(220)}];
+  v.pageCount = 3;
+  v.indexedPages = 1;
+  app.input('needle');
+  await app.runTimer();
+  list.scrollTop = 452;
+  const first = list.children[0], next = list.children.at(-1);
+  app.document.activeElement = next;
+  v.pageTexts.push({pageNumber: 2, text: 'needle'});
+  v.indexedPages++;
+  v.onIndex();
+  await app.runTimer();
+  assert.equal(list.children[0] === first, true);
+  assert.equal(list.children.at(-1) === next, true);
+  assert.equal(list.scrollTop, 452);
+  assert.match(first.querySelector('.meta').textContent, /1\/221/);
+  assert.equal(app.get('search-status').textContent, '1 / 220', 'no live announcements for interim totals');
+  v.pageTexts.push({pageNumber: 3, text: 'needle'});
+  v.indexedPages++;
+  v.onIndex();
+  await app.runTimer();
+  assert.equal(app.get('search-status').textContent, '1 / 222');
+});
+
+test('clearing progress survives a change to the size of earlier pages', async () => {
+  const saved = [];
+  const app = await setup({
+    startup: { data: new Uint8Array([37, 80, 68, 70]), name: 'sample.pdf' },
+    readingFingerprint: () => 'content:sample',
+    saveReadingPosition: (_, state) => saved.push(state),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  let top = 9200, pdfY = 480;
+  app.viewer.getState = () => ({
+    page: 9, zoom: '150', scrollTop: top, scrollLeft: 0, anchor: {page: 9, pdfX: 107, pdfY},
+  });
+  app.viewer.restoringPosition = true;
+  app.dispatch('pagehide', {});
+  assert.equal(saved.length, 0, 'do not save placeholder progress');
+  app.viewer.beginNavigation = () => { app.viewer.restoringPosition = false; };
+  app.click('btn-clear-reading-positions');
+  assert.equal(app.viewer.restoringPosition, false, 'cancel the earlier restore');
+  top -= 2912;
+  app.dispatch('pagehide', {});
+  assert.equal(saved.length, 0, 'same PDF position after resizing earlier pages');
+  top += 120;
+  pdfY -= 80;
+  app.dispatch('pagehide', {});
+  assert.equal(saved.length, 1, 'resume saving when the reader moves');
+});
+
+test('the keyboard entry follows history changes while the search rail is closed', async () => {
+  const app = await setup({ innerWidth: 1440 });
+  const v = app.viewer;
+  v.pageTexts = [1, 2, 3].map(pageNumber => ({ pageNumber, text: 'Section' }));
+  v.jumpToHit = async index => { v.hitIndex = index; };
+  app.input('Section'); await app.runTimer();
+  const rows = app.get('search-list').querySelectorAll('.search-hit');
+  await rows[2].listeners.click();
+  app.click('btn-rail-close');
+  v.hitIndex = 1;
+  v.onRestoreHit();
+  assert.deepEqual(rows.map(row => row.tabIndex), [-1, -1, -1], 'closed rail stays inert');
+  app.click('btn-search-toggle');
+  assert.deepEqual(rows.map(row => row.tabIndex), [-1, 0, -1]);
+  assert.equal(rows[1].attrs['aria-current'], 'true');
 });
